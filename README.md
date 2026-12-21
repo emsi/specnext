@@ -23,8 +23,17 @@ run `./sync/build.sh /path/to/v1.2/sync` with that release's source directory.
 The output goes under `build/dot/` in the selected directory.
 
 With SDCC 4.2 the script selects `--sdcccall 0` for the assembly routines.
-That compiler reports warning 84 about `filehandle` in `nextsync.c`.
-The read is guarded by the same condition that initializes the handle.
+The original v1.2 source can produce warning 84 about `filehandle` with
+that compiler.
+
+Run the server tests with `python3 -B -m unittest discover -s sync/server`.
+After building the commands, run `python3 -B sync/tests/test_dot.py` on
+Linux to exercise the binaries against the server. This second suite needs
+a C compiler and the Z80Ex development library (Debian `libz80ex-dev`).
+Neither is required to run the server or use the dot commands.
+
+See [setup and protocol](sync/nextsync.txt) and
+[diagnosing stalled transfers](sync/transfer-diagnostics.md).
 
 ## zx spectrum next resources
 

@@ -12,8 +12,8 @@ flags=(-mz80 --no-std-crt0 --opt-code-speed)
 cflags=(--peep-asm --peep-return)
 sdcc_help=$(sdcc -mz80 --help)
 if [[ $sdcc_help == *--sdcccall* ]]; then
-    # The assembly routines expect arguments on the stack. SDCC 4.2 also
-    # warns about the guarded filehandle read, so keep warnings nonfatal.
+    # The assembly routines expect arguments on the stack. Keep warnings
+    # nonfatal for SDCC 4.2 builds of the original v1.2 source.
     flags+=(--sdcccall 0)
 else
     cflags+=(--Werror)

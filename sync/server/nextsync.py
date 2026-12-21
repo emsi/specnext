@@ -24,6 +24,9 @@ from typing import BinaryIO
 
 PORT = 2048
 VERSION = b"NextSync3"
+SAFE_PAYLOAD = 256
+MAX_RESTARTS = 3
+MAX_REPLAYS = 8
 IGNOREFILE = Path("syncignore.txt")
 SYNCPOINT = Path("syncpoint.dat")
 SCRIPT = Path(__file__).resolve()
@@ -39,17 +42,46 @@ def signature(info):
     return [info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_dev, info.st_ino]
 
 
+@dataclass
+class LegacyCheckpoint:
+    data: bytes
+    mtime_ns: int
+
+    def unchanged(self, sources):
+        # Match the original server's filename + mtime rule. Never open
+        # paths from the list. Only trust names in the current scan.
+        lines = self.data.decode("utf-8-sig").splitlines()
+        names = {name.replace("\\", "/") for name in lines}
+        return {s.path.as_posix(): s.version for s in sources
+                if s.path.as_posix() in names and s.version[1] <= self.mtime_ns}
+
+    def backup(self):
+        # A previous backup might belong to another run of the old server.
+        with tempfile.NamedTemporaryFile(dir=".", prefix=".syncpoint-", suffix=".legacy",
+                                         delete=False) as stream:
+            stream.write(self.data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.utime(stream.name, ns=(self.mtime_ns, self.mtime_ns))
+        return Path(stream.name).name
+
+
 def load_checkpoint():
     try:
-        with SYNCPOINT.open(encoding="utf-8") as stream:
-            doc = json.load(stream)
+        with SYNCPOINT.open("rb") as stream:
+            data = stream.read()
+            modified = os.fstat(stream.fileno()).st_mtime_ns
     except FileNotFoundError:
         return {}
-    except (ValueError, RecursionError):
-        doc = None
+    text = data.decode("utf-8-sig")
+    if not text.lstrip().startswith(("{", "[")) and "\0" not in text:
+        return LegacyCheckpoint(data, modified)
+    try:
+        doc = json.loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise OSError(f"Cannot read {SYNCPOINT}, check or restore it: {exc}") from exc
     if not isinstance(doc, dict) or not isinstance(doc.get("targets"), dict):
-        log.warning("Legacy or invalid %s, sending all eligible files again", SYNCPOINT)
-        return {}
+        raise OSError(f"Invalid checkpoint structure in {SYNCPOINT}")
     if doc.get("version") != 1:
         raise OSError(f"Unsupported checkpoint version in {SYNCPOINT}")
     return doc["targets"]
@@ -176,6 +208,8 @@ class Transfer:
     stream: BinaryIO
     number: int = 0
     eof: bool = False
+    retries: int = 0
+    restarts: int = 0
 
     def unchanged(self):
         return (signature(os.fstat(self.stream.fileno())) == self.source.version
@@ -193,6 +227,7 @@ class Transfer:
         return packet
 
     def restart(self):
+        self.restarts += 1
         self.stream.seek(0)
         self.number = 0
         self.eof = False
@@ -206,15 +241,25 @@ class Session:
         self.started = self.finished = False
         self.active = None
         self.last = None
+        self.limit = options.payload
+        self.replays = 0
+        self.max_wait = self.max_prepare = self.max_send = 0.0
+        self.sent_at = None
         self.failures = self.completed = self.payload = 0
         self.packets = self.wire_bytes = self.retries = self.restarts = 0
 
     def prepare(self):
-        self.targets = load_checkpoint()
-        previous = self.targets.get(self.target, {})
-        if not isinstance(previous, dict):
-            previous = {}
+        history = load_checkpoint()
         sources, self.failures = scan_files(self.options.drive)
+        if isinstance(history, LegacyCheckpoint):
+            # Only the first target inherits the old, unscoped list.
+            self.targets = {}
+            previous = history.unchanged(sources)
+        else:
+            self.targets = history
+            previous = history.get(self.target, {})
+            if not isinstance(previous, dict):
+                raise OSError(f"Invalid history for {self.target} in {SYNCPOINT}")
         pending = []
         self.known = {}
         for source in sources:
@@ -227,7 +272,12 @@ class Session:
         # Drop deleted files and invalidate old entries before the client can
         # truncate them, even if a forced re-transfer is interrupted.
         self.targets[self.target] = self.known
-        if previous != self.known:
+        if isinstance(history, LegacyCheckpoint):
+            backup = history.backup()
+            save_checkpoint(self.targets)
+            log.info("Imported %d unchanged files for %s from %s (backup %s)",
+                     len(self.known), self.target, SYNCPOINT, backup)
+        elif previous != self.known:
             save_checkpoint(self.targets)
         log.info("%d pending files, %d bytes for %s", len(pending),
                  sum(s.size for s in pending), self.target)
@@ -289,10 +339,44 @@ class Session:
         return frame(END)
 
     def send(self, packet):
-        self.conn.sendall(packet)
+        start = time.monotonic()
+        self.max_prepare = max(self.max_prepare, start - self.request_at)
+        try:
+            self.conn.sendall(packet)
+        finally:
+            self.max_send = max(self.max_send, time.monotonic() - start)
+        self.sent_at = time.monotonic()
         self.wire_bytes += len(packet)
         self.packets += 1
         log.debug("Sent packet %d, %d bytes", packet[-1], len(packet))
+
+    def recover(self, cmd):
+        transfer = self.active
+        if cmd == b"Restart":
+            if transfer.restarts >= MAX_RESTARTS:
+                raise ConnectionError("Too many restarts of the same file")
+            self.restarts += 1
+        else:
+            self.replays += 1
+            if self.replays > MAX_REPLAYS:
+                raise ConnectionError("Too many retries of the same packet")
+            self.retries += 1
+            if transfer:
+                transfer.retries += 1
+
+        if transfer:
+            log.warning("%s for %s at byte %d of %d, packet %d",
+                        cmd.decode(), transfer.source.path, transfer.stream.tell(),
+                        transfer.source.size, self.last[-1])
+            if self.limit > SAFE_PAYLOAD and (cmd == b"Restart" or transfer.retries >= 2):
+                # The ESP may be overrunning the UART. Change only future Get
+                # replies. Retry must reproduce the cached frame byte for byte.
+                self.limit = SAFE_PAYLOAD
+                log.warning("Using %d-byte payloads for the rest of this connection", self.limit)
+        if cmd == b"Restart":
+            transfer.restart()
+            return frame(b"Back")
+        return self.last
 
     def run(self):
         self.conn.settimeout(self.options.timeout)
@@ -300,6 +384,14 @@ class Session:
         start = time.monotonic()
         try:
             for cmd in commands(self.conn):
+                self.request_at = time.monotonic()
+                if self.sent_at is not None:
+                    gap = self.request_at - self.sent_at
+                    self.sent_at = None
+                    self.max_wait = max(self.max_wait, gap)
+                    if gap >= 1 and self.active:
+                        log.warning("%.2fs waiting for %r at byte %d of %s", gap, cmd,
+                                    self.active.stream.tell(), self.active.source.path)
                 log.debug("Request %r", cmd)
                 if cmd == b"Bye":
                     self.send(frame(b"Later"))
@@ -311,31 +403,37 @@ class Session:
                     connected = True
                     packet = frame(VERSION)
                 elif cmd == b"Retry" and self.last is not None:
-                    self.retries += 1
-                    packet = self.last
+                    packet = self.recover(cmd)
                 elif connected and cmd in (b"Next", b"Neex"):
                     packet = self.next_file()
                 elif self.active and cmd in (b"Get", b"Gee"):
-                    packet = self.active.get(self.options.payload)
+                    packet = self.active.get(self.limit)
                 elif self.active and cmd == b"Restart":
-                    self.restarts += 1
-                    self.active.restart()
-                    packet = frame(b"Back")
+                    packet = self.recover(cmd)
                 else:
                     self.send(frame(b"Error"))
                     continue
+                if cmd != b"Retry":
+                    self.replays = 0
                 self.send(packet)
                 self.last = packet
         finally:
+            if self.sent_at is not None and not self.finished:
+                # Include the final silence on a reset or receive timeout.
+                self.max_wait = max(self.max_wait, time.monotonic() - self.sent_at)
             if self.active:
+                log.warning("Interrupted transfer: %s at byte %d of %d (payload limit %d)",
+                            self.active.source.path, self.active.stream.tell(),
+                            self.active.source.size, self.limit)
                 self.active.stream.close()
-                log.warning("Interrupted transfer: %s", self.active.source.path)
             if self.started and not self.finished:
                 log.warning("Session incomplete, %d files checkpointed this session", self.completed)
             log.info("%d completed (%d file bytes), %d skipped, %d packets "
-                     "(%d wire bytes), %d retries, %d restarts in %.2fs",
+                     "(%d wire bytes), %d retries, %d restarts in %.2fs. "
+                     "Max wait for request %.3fs, prepare %.3fs, send %.3fs",
                      self.completed, self.payload, self.failures, self.packets,
-                     self.wire_bytes, self.retries, self.restarts, time.monotonic() - start)
+                     self.wire_bytes, self.retries, self.restarts, time.monotonic() - start,
+                     self.max_wait, self.max_prepare, self.max_send)
         return self.finished and not self.failures
 
 
@@ -351,6 +449,7 @@ def serve(listener, options):
                 continue
             log.info("Connected by %s:%d", host, port)
             try:
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 success = Session(conn, host, options).run()
             except TimeoutError:
                 log.warning("Connection timed out after %g seconds", options.timeout)
@@ -371,7 +470,8 @@ def parse_args(argv=None):
     for letter in "cde":
         parser.add_argument("-" + letter, dest="drive", action="store_const", const=letter + ":/",
                             help=f"send to drive {letter.upper()}")
-    parser.add_argument("-s", dest="payload", action="store_const", const=256, help="safe 256-byte packets")
+    parser.add_argument("-s", dest="payload", action="store_const", const=SAFE_PAYLOAD,
+                        help="use 256-byte payloads from the start")
     parser.add_argument("-u", dest="payload", action="store_const", const=1455, help="unsafe 1455-byte packets")
     parser.add_argument("--timeout", type=float, default=30,
                         help="socket timeout in seconds (default 30, maximum 86400)")
@@ -386,7 +486,8 @@ def parse_args(argv=None):
 
 
 def show_root(options):
-    log.info("NextSync server, protocol %s, sync root %s", VERSION.decode(), Path.cwd())
+    log.info("NextSync server, protocol %s, per-file checkpoints, sync root %s",
+             VERSION.decode(), Path.cwd())
     if options.bind == "0.0.0.0":
         try:
             hostname, _, addresses = socket.gethostbyname_ex(socket.gethostname())
@@ -395,7 +496,7 @@ def show_root(options):
             log.warning("Could not look up local addresses: %s", exc)
     if not IGNOREFILE.is_file():
         log.warning("No %s, check the sync root before connecting", IGNOREFILE)
-    load_checkpoint()  # Warn about legacy data before the Next connects.
+    load_checkpoint()  # Reject damaged JSON before accepting a transfer.
     files, _ = scan_files(options.drive)
     size = sum(source.size for source in files)
     log.log(logging.WARNING if len(files) >= 100 or size >= 1_000_000 else logging.INFO,

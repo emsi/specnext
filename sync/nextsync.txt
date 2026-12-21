@@ -1,4 +1,4 @@
-NextSync 1.1
+NextSync 1.2+
 by Jari Komppa 2020
 http://iki.fi/sol
 
@@ -41,8 +41,8 @@ should get copied over.
 You don't need (and should not!) have all of the sd card's files in
 your sync folder.
 
-The sever creates syncpoint.dat to know which files are new. If you
-want to sync everything, just delete the file.
+The server creates syncpoint.dat to remember completed transfers.
+To send everything to one client again, run the server with -a once.
 
 If you have files in your sync folder you don't want to be synced
 (such as temporary files from compilation), you can add them to the
@@ -85,8 +85,9 @@ DESKTOP SIDE SETUP
 
 ZX SPECTRUM NEXT SIDE SETUP
 
-5.  Copy dot/sync from this distribution to your spectrum next sd card
-    (into the dot directory).
+5. Copy sync, syncslow and syncfast from build/dot/ to the SD card's
+   /dot/ directory. The updated commands print NextSync 1.2+ and the
+   requested UART baud rate when connecting.
    
 6. Make sure the WIFI module is working on the next. If you've never
    used it, run the /demos/esp/wifi.bas from the spectrum next sd card.
@@ -115,8 +116,9 @@ eligible files. Removing syncpoint.dat resets history for all clients.
 
 Use Ctrl+C to stop the server.
 
-If you're having problems, try syncslow.
-If you're NOT having problems, try syncfast.   
+If transfers stall, try the server with -s and run .sync. If problems
+persist, try .syncslow. For higher throughput on a stable link, use
+.syncfast. See transfer-diagnostics.md for UART rates and log examples.
     
     
 Troubleshooting
@@ -143,7 +145,7 @@ Troubleshooting
     - Is the Next's wifi configured to be on the same network?
     - The server name is stored in c:/sys/config/nextsync.cfg
 
-"Server version mismatch"
+"Handshake failed"
     - Use the same version of server and .sync
     - Try syncslow.
     - If you do and still get this, something is seriously wrong.
@@ -162,13 +164,19 @@ Transfer hangs
     The server closes a stalled connection after 30 seconds. Use --timeout
     to select a positive number of seconds up to 86400. The server keeps
     listening after a failed connection unless started with -o.
-    Use -v to log each request and response size.
+    Use -v to log each request and response size. The session summary
+    separates time waiting for a request from preparing and sending data.
+
+"Sync incomplete"
+    Look for the preceding error. A file that could not be opened stays
+    pending while other files continue. An SD write or close failure
+    ends the connection. Fix the issue and run the same command again.
+    The interrupted file may be partial and will restart from byte zero.
 
 A lot of retries/restarts:
-    - Try syncslow. Alternatively (or in addition), you can try running
-      the server with the -s option, which shrinks the packet size
-      down to 256 bytes (from 1024 bytes). This is slower, but will
-      always fit in the next's buffers.
+    - Try .syncslow or use -s on the server to start with smaller packets.
+      The server also reduces future payloads to 256 bytes after the first
+      Restart or two Retry requests for one file, until disconnect.
 
 It's so slow:
     - This is 8-bit technology we're talking about. You may wan to try
@@ -191,9 +199,16 @@ Server options
 The server stores per-file metadata in syncpoint.dat as JSON. It compares
 size, timestamps and file identity with the last completed transfer for
 each client IPv4 address and drive prefix. It replaces the file atomically.
-A legacy filename list or malformed JSON has no reliable per-file history.
-The first sync resends all eligible files and builds fresh history. Avoid
-alternating old and new servers in the same directory.
+
+The first client to request a file inherits an old filename list. Only
+listed, eligible files whose modification times are no newer than the
+list are credited, using the old server's rule. The server backs up the
+list as a hidden .syncpoint-*.legacy file and writes JSON before sending
+the first header. The old list cannot prove that the SD writes succeeded
+or identify the device. Use --allow to select the intended Next or -a
+to disregard the list. Avoid alternating server versions in one directory.
+The old server cannot read JSON. Repair or restore damaged JSON before
+restarting the server.
 
 Changing client IP or selecting a different drive prefix starts a separate
 history. The default prefix / cannot distinguish the Next's current drives.
@@ -204,8 +219,9 @@ all recorded metadata identical.
 The client confirms a transfer by requesting the empty end-of-file packet
 and then sending Next. The server saves that file's checkpoint before
 sending another header. A disconnect leaves completed files recorded.
-Skipped and unfinished files stay pending. NextSync3 cannot confirm SD card writes.
-Check the destination if a write fails and use -a to retry.
+Skipped and unfinished files stay pending. The 1.2+ commands check the
+file size, SD write counts and close status before confirming. Earlier
+clients may confirm failed writes. Use -a if you suspect that happened.
 
     -a     Send all eligible files, keeping the ignore rules.
     -o     Serve one allowed connection. Exit with status 1 on an incomplete
@@ -247,8 +263,8 @@ try the "safe" payload size option:
 
 nextsync.py -s
 
-This shrinks the payload size to 256 bytes, which will fit into the
-next's buffers.
+This shrinks the payload size to 256 bytes, or 261 bytes with framing.
+ESP messages consume additional UART buffer space.
 
 To go the other way and squeeze just a little bit more transfer rate,
 you can tell the server to send slightly oversized "unsafe" packets:
@@ -327,13 +343,16 @@ Retry:
 next:"Retry"
 server: resend previous response with its original packet number
 - Note that this can also happen after 'Next' packet.
-- Retrying happens forever
+- The 1.2+ client makes at most four recovery attempts per packet.
+  The server permits eight consecutive replays of a cached response.
 
 Restart:
 next:"Restart"
 server: "Back"
-- Used when nextsync notices packet number problem
-- Server rewinds file to the beginning
+- The 1.2+ client first tries to recover the expected packet in place.
+  It permits one whole-file restart per file after persistent mismatch.
+  The server rewinds the file and permits up to three restarts per file
+  for compatibility with older clients.
 
 next: "Sync", "Sync1", "Sync2"
 server: "Nextsync 0.8 or later needed"

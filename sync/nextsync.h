@@ -1,7 +1,7 @@
 extern unsigned char fopen(unsigned char *fn, unsigned char mode);
-extern void fclose(unsigned char handle);
+extern unsigned char fclose(unsigned char handle);
 extern unsigned short fread(unsigned char handle, unsigned char* buf, unsigned short bytes);
-extern void fwrite(unsigned char handle, unsigned char* buf, unsigned short bytes);
+extern unsigned short fwrite(unsigned char handle, unsigned char* buf, unsigned short bytes);
 extern void makepath(char *pathspec); // must be 0xff terminated!
 extern void conprint(char *txt) __z88dk_fastcall;
 extern void println(char * t);
@@ -26,7 +26,8 @@ __sfr __banked __at 0x133b UART_TX;
 __sfr __banked __at 0x143b UART_RX;
 __sfr __banked __at 0x153b UART_CTL;
 
-extern unsigned short receive(char *b);
+extern volatile unsigned char uart_errors;
+extern unsigned short receive(char *b, unsigned short capacity);
 extern char checksum(char *dp, unsigned short len);
 
 extern void memcpy(char *dest, const char *source, unsigned short count);

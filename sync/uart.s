@@ -3,34 +3,64 @@
 	.globl _receive
 	.area _CODE
 
-;extern unsigned short receive(char *b)
+; Bits 6 (framing) and 2 (overflow) clear on reading $133b.
+_uart_errors::
+    .db 0
+
+;extern unsigned short receive(char *b, unsigned short capacity)
 _receive::
 ; bc port
-; hl count
+; hl remaining capacity
 ; de outbuf
     pop hl  ; return address
     pop de  ; char *b
+    pop bc  ; capacity
+    push bc
     push de ; restore stack
     push hl
-    ld hl, #0 ; count
+    push bc
+    ld h, b
+    ld l, c
     ld bc, #0x133b   ; uart tx
+    jr checkspace
 nextbyte:
     in a, (c)
-    and a, #0x01
-    jr z, done   ; nothing incoming, done
+    and a, #0x45
+    dec a
+    jr nz, status ; common path is one byte ready with no errors
+readbyte:
     inc b        ; to uart rx
     in a, (c)
     ld (de), a   ; store to buffer
     and a, #0x07
     out (254), a ; blinky
     inc de       ; inc buffer idx
-    inc hl       ; inc count
+    dec hl
     dec b        ; back to tx
-    jp nextbyte
+checkspace:
+    ld a,h
+    or l
+    jr nz, nextbyte
+    jr done
+status:
+    inc a
+    jr z, done   ; no byte, no error
+    push hl
+    ld hl, #_uart_errors
+    push af
+    or (hl)
+    ld (hl), a
+    pop af
+    pop hl
+    rrca
+    jr c, readbyte ; still consume the byte if present
 done:     
     xor a
     out (254), a ; blinky
-    ret        ; hl = count
+    pop de
+    ex de,hl
+    sbc hl,de    ; initial capacity - space left
+    ret
 
 
 ;extern char checksum(char *dp, unsigned short len)

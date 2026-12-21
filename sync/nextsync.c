@@ -29,27 +29,29 @@ layers in play.
 
 #define TIMEOUT 20000
 #define TIMEOUT_FLUSHUART 10000
+#define BUFSIZE 2048
+#define MAX_RETRIES 4
 
 //#define SYNCSLOW
 //#define SYNCFAST
 
 // See calc_prescalar.c for the prescalar calculation code
 static const unsigned short prescalar_values[] = {
-  243,   248,   255,   260,   269,   277,   286,   234, // (0) 115200
-  486,   496,   511,   520,   538,   555,   572,   468, // (1) 57600
+  243,   248,   256,   260,   269,   278,   286,   234, // (0) 115200
+  486,   496,   512,   521,   538,   556,   573,   469, // (1) 57600
   729,   744,   767,   781,   807,   833,   859,   703, // (2) 38400
-  896,   914,   942,   960,   992,  1024,  1056,   864, // (3) 31250
- 1458,  1488,  1534,  1562,  1614,  1666,  1718,  1406, // (4) 19200
- 2916,  2976,  3069,  3125,  3229,  3333,  3437,  2812, // (5) 9600
- 5833,  5952,  6138,  6250,  6458,  6666,  6875,  5625, // (6) 4800
-11666, 11904, 12276, 12500, 12916, 13333, 13750, 11250, // (7) 2400
-  121,   124,   127,   130,   134,   138,   143,   117, // (8) 230400
-   60,    62,    63,    65,    67,    69,    71,    58, // (9) 460800
-   48,    49,    51,    52,    53,    55,    57,    46, // (10) 576000
-   30,    31,    31,    32,    33,    34,    35,    29, // (11) 921600
-   24,    24,    25,    26,    26,    27,    28,    23, // (12) 1152000
-   18,    19,    19,    20,    20,    21,    22,    18, // (13) 1500000
-   14,    14,    14,    15,    15,    16,    16,    13  // (14) 2000000    
+  896,   914,   943,   960,   992,  1024,  1056,   864, // (3) 31250
+ 1458,  1488,  1535,  1563,  1615,  1667,  1719,  1406, // (4) 19200
+ 2917,  2976,  3069,  3125,  3229,  3333,  3438,  2813, // (5) 9600
+ 5833,  5952,  6138,  6250,  6458,  6667,  6875,  5625, // (6) 4800
+11667, 11905, 12277, 12500, 12917, 13333, 13750, 11250, // (7) 2400
+  122,   124,   128,   130,   135,   139,   143,   117, // (8) 230400
+   61,    62,    64,    65,    67,    69,    72,    59, // (9) 460800
+   49,    50,    51,    52,    54,    56,    57,    47, // (10) 576000
+   30,    31,    32,    33,    34,    35,    36,    29, // (11) 921600
+   24,    25,    26,    26,    27,    28,    29,    23, // (12) 1152000
+   19,    19,    20,    20,    21,    21,    22,    18, // (13) 1500000
+   14,    14,    15,    15,    16,    16,    17,    14, // (14) 2000000
 };
 
 // Uart setup based on code by D. ‘Xalior’ Rimron-Soutter
@@ -62,10 +64,19 @@ void setupuart(char mode)
    UART_RX = (unsigned char)(prescalar) & 0x7f;
 }
 
+// Status bits clear on read. Keep evidence even if Retry recovers the data.
+unsigned char uart_status()
+{
+    unsigned char status = UART_TX;
+    if (status & 0x44) uart_errors |= status;
+    return status;
+}
+
 // Just flush as much as is in the queue right now.
 void flush_uart()
 {
-    while (UART_TX & 1)
+    unsigned short budget = BUFSIZE;
+    while (budget-- && (uart_status() & 1))
     {
         UART_RX;
     }
@@ -75,11 +86,13 @@ void flush_uart()
 void flush_uart_hard()
 {
     unsigned short timeout = TIMEOUT_FLUSHUART;
+    unsigned short budget = BUFSIZE;
     while (timeout)
     {
-        if (UART_TX & 1)
+        if (uart_status() & 1)
         {
             UART_RX;
+            if (!--budget) return;
             timeout = TIMEOUT_FLUSHUART;
         }
         timeout--;
@@ -93,7 +106,7 @@ unsigned char receive_slow()
 #else
     unsigned short timeout = 20;
 #endif    
-    while (timeout && !(UART_TX & 1)) 
+    while (timeout && !(uart_status() & 1))
     { 
         // wait for data.
         timeout--; 
@@ -102,20 +115,21 @@ unsigned char receive_slow()
     return UART_RX;
 }
 
-void send(const char *b, unsigned char bytes)
+unsigned char send(const char *b, unsigned char bytes)
 {
     unsigned short timeout = TIMEOUT;
     unsigned char t;
-    while (timeout && bytes)
+    while (bytes)
     {
         // busy wait until byte is transmitted
         do
         {
             timeout--;
-            t = UART_TX;
+            t = uart_status();
         }
         while ((t & 2) && timeout); // bit 1 = 1 if the Tx buffer is full
         
+        if (!timeout) return 1;
         UART_TX = *b;
 
         gPort254 = *b & 7;
@@ -133,131 +147,126 @@ void send(const char *b, unsigned char bytes)
         do
         {
             timeout--;
-            t = UART_TX;       
+            t = uart_status();
         }
         while (!(t & 16) && timeout); // bit 4 = 1 if the Tx buffer is empty
     }
+    return timeout == 0;
 }
 
-// Anatomy of a cipxfer:
-// [s]"AT+CIPSENDEX=5\r\n"
-// [at]"AT+CIPSENDEX=5\r\r\n\r\nOK\r\n> "
-// [s]"Sync3"
-// [bi]"\r\nRecv 5 bytes\r\n\r\nSEND OK\r\n\r\n+IPD,14:\0\x0eNextSync33\x0a\0"
-unsigned short bufinput(char *buf)
+// Read exactly one ESP +IPD body. Never drain bytes from the next indication.
+unsigned short bufinput(char *buf, unsigned short room)
 {
+#ifdef SYNCSLOW
+    unsigned short timeout = 2000; // receive_slow polls ten times longer
+#else
     unsigned short timeout = TIMEOUT;
-    unsigned short datalen = 0;
-    unsigned short ofs = 0;
-    unsigned char r;
-    while (timeout && receive_slow() != '+') { timeout--; }
-    // TODO: size/speed opt
-    if (receive_slow() != 'I') return 0; // should be I
-    if (receive_slow() != 'P') return 0; // should be P
-    if (receive_slow() != 'D') return 0; // should be D
-    if (receive_slow() != ',') return 0; // should be ,
-    datalen = receive_slow() - '0'; // first digit
-    r = receive_slow();
-    while (r != ':') // TODO: possible inf loop
+#endif
+    unsigned short size = 0, ofs = 0;
+    unsigned char r, digits = 0;
+    while (receive_slow() != '+')
+        if (!--timeout) return 0;
+    if (receive_slow() != 'I' || receive_slow() != 'P' ||
+        receive_slow() != 'D' || receive_slow() != ',') return 0;
+    while ((r = receive_slow()) != ':')
     {
-        datalen = mulby10(datalen);
-        datalen += r - '0';
-        r = receive_slow();
-        if (r != ':' && (r < '0' || r > '9')) return 0;
+        if (r < '0' || r > '9' || ++digits > 4) return 0;
+        size = mulby10(size) + r - '0';
+        if (size > room) return 0;
     }
-
-    if (datalen > 2048 || datalen == 0) return 0;
-	
-    do
+    timeout = TIMEOUT;
+    while (ofs < size)
     {
-        ofs += receive(buf + ofs);
-        timeout--;
+        ofs += receive(buf + ofs, size - ofs);
+        if (!--timeout) return 0;
     }
-    while (timeout && ofs < datalen);
-
-    return ofs;    
+    return size;
 }
 
 unsigned char atcmd(char *cmd, char *expect, char expectlen, char *buf)
 {
-    unsigned short len = 0;
-    unsigned short timeout = TIMEOUT;
-    unsigned short retrycount = 100;
-    unsigned char l = 0;
-        
-    while (cmd[l]) l++;        
+    unsigned short len = 0, timeout = TIMEOUT, count, start;
+    unsigned char retrycount = 5, l = 0;
+    while (cmd[l])
+    {
+        if (l == 255) return 1;
+        l++;
+    }
 retryatcmd:
     flush_uart();
-    send(cmd, l);      
-
-    while (timeout && len < 2048)
-    {        
-        len += receive(buf + len);
-        timeout--;
-        if (strinstr(buf, expect, len, expectlen))
+    if (send(cmd, l)) return 1;
+    if (!expectlen) return 0;
+    while (timeout-- && len < BUFSIZE)
+    {
+        count = receive(buf + len, BUFSIZE - len);
+        if (!count) continue;
+        // Only newly received bytes and a possible partial match matter.
+        // Our longest response token is ERROR (five characters).
+        start = len > 4 ? len - 4 : 0;
+        len += count;
+        if (strinstr(buf + start, expect, len - start, expectlen)) return 0;
+        if (strinstr(buf + start, "busy", len - start, 4))
         {
-            return 0;
-        }
-        if (strinstr(buf, "busy", len, 4))
-        {
-            if (!retrycount)
-                return 1;
+            if (!retrycount--) return 1;
+            flush_uart_hard();
             len = 0;
-            retrycount--;
             goto retryatcmd;
         }
     }    
     return 1;
 }
 
-// max cmdlen = 9
-void cipxfer(char *cmd, unsigned char cmdlen, unsigned char *output, unsigned short *len, unsigned char **dataptr)
-{    
-    const char *cipsendcmd_c="AT+CIPSENDEX=0\r\n";
-    char *cipsendcmd = (char *)cipsendcmd_c;
-    unsigned short received, expected;
-    unsigned short timeout = 5; // relatively small timeout needed because bufinput has timeout
+// A reply may span several ESP indications, even between its two size bytes.
+// Return payload length plus checksum and sequence (>=3), or zero on failure.
+unsigned short cipxfer(char *cmd, unsigned char cmdlen, unsigned char *output)
+{
+    char cipsendcmd[] = "AT+CIPSENDEX=0\r\n";
+    unsigned short received = 0, expected = 0, r;
     cipsendcmd[13] = '0' + cmdlen;
-    *len = 0;
-    if (atcmd(cipsendcmd, ">", 1, output)) // cipsend prompt
-    {
-        return;
-    }
+    if (atcmd(cipsendcmd, ">", 1, output)) return 0;
     flush_uart();
-    expected = 2; // always expect at least 2 bytes. Actually, we should expect at least 5.. size+checksums
-    received = 0;
-    send(cmd, cmdlen);
-    do 
+    if (send(cmd, cmdlen)) return 0;
+    do
     {
-        unsigned short r = bufinput(output + received);
+        r = bufinput(output + received, (expected ? expected : BUFSIZE) - received);
+        if (!r) return 0;
         received += r;
-        if (expected == 2 && received > 2)
+        if (!expected && received >= 2)
         {
-            expected = ((output[0]<<8) | output[1]);
-            if (expected < 5 || expected > 2048)
-            {
-                return;
-            }
+            expected = ((unsigned short)output[0] << 8) | output[1];
+            if (expected < 5 || expected > BUFSIZE || received > expected) return 0;
         }
-        timeout--;
     }
-    while (timeout && received < expected);
-    *dataptr = output + 2; // skip size bytes
-    *len = received - 2; // reduce size bytes    
+    while (!expected || received < expected);
+    if (checksum(output + 2, received - 5)) return 0;
+    return received - 2;
 }
 
 #ifndef SYNCSLOW
+// With integer divisors, even the nearest 2 Mbaud setting is about
+// 3% off at 31, 33 and 27 MHz. Keep both UARTs on the same nominal rate.
+unsigned char fastmode()
+{
+#ifdef SYNCFAST
+    unsigned char video = readnextreg(0x11) & 7;
+    return (video == 4 || video >= 6) ? 13 : 14;
+#else
+    return 12;
+#endif
+}
+
 char gofast(char *inbuf)
 {
-#ifdef SYNCFAST    
-    #define FAST_UART_MODE 14    
-    atcmd("AT+UART_CUR=2000000,8,1,0,0\r\n", "", 0, inbuf);
+    unsigned char mode = fastmode();
+#ifdef SYNCFAST
+    if (mode == 13)
+        atcmd("AT+UART_CUR=1500000,8,1,0,0\r\n", "", 0, inbuf);
+    else
+        atcmd("AT+UART_CUR=2000000,8,1,0,0\r\n", "", 0, inbuf);
 #else
-    #define FAST_UART_MODE 12
     atcmd("AT+UART_CUR=1152000,8,1,0,0\r\n", "", 0, inbuf);
-#endif    
-
-    setupuart(FAST_UART_MODE);
+#endif
+    setupuart(mode);
     flush_uart_hard();
     if (atcmd("\r\n", "ERROR", 5, inbuf))
     {
@@ -268,69 +277,77 @@ char gofast(char *inbuf)
 }
 #endif
 
-char transfer(char *fn, unsigned char *inbuf)
-{
-    unsigned char *dp;
-    unsigned long received = 0;
-    unsigned short len;
-    unsigned char filehandle;
-    unsigned char packetno = 0;
-    unsigned char failcount = 0;
+// Retry a lost, corrupt or misnumbered packet in place first. A whole-file
+// restart is only for persistent loss of sequence, once per file at most.
+enum { COMPLETE, FAILED, SKIPPED };
 
+char transfer(char *fn, unsigned char fnlen, unsigned char *inbuf, unsigned long size)
+{
+    unsigned char *dp = inbuf + 2;
+    unsigned char filehandle, packetno, attempts, restarted = 0;
+    unsigned long left;
+    unsigned short len;
 restart:
+    packetno = 0;
+    left = size;
     filehandle = createfilewithpath(fn);
-    if (filehandle == 0)
+    if (!filehandle)
     {
         println("Unable to open file");
-        return 0;
+        return SKIPPED;
     }
-
-    do
+    for (;;)
     {
-        cipxfer("Get", 3, inbuf, &len, &dp);
-retry:
-        if (dp[len - 1] != packetno)
+        len = cipxfer("Get", 3, inbuf);
+        attempts = 0;
+        for (;;)
         {
-            if (len == 5+3 && checksum(dp, len - 3) == 0 && memcmp(dp, "Error", 5) == 0)
+            // If Get never reached the server, Retry returns the preceding
+            // frame. The first header even shares packet number zero.
+            unsigned char previous = attempts && len &&
+                ((left == size && !restarted && len == fnlen + 8 && dp[4] == fnlen &&
+                  !memcmp(dp + 5, fn, fnlen)) ||
+                 (left == size && restarted && len == 7 && !memcmp(dp, "Back", 4)) ||
+                 (left != size && dp[len - 1] == (unsigned char)(packetno - 1)));
+            if (!previous && len && dp[len - 1] == packetno &&
+                (len > 3 || !left) && len - 3 <= left &&
+                !(len == 8 && left != 5 && !memcmp(dp, "Error", 5))) break;
+            if (++attempts > MAX_RETRIES)
             {
-                goto doretry;
+                fclose(filehandle);
+                if (len && !restarted)
+                {
+                    restarted = 1;
+                    flush_uart_hard();
+                    len = cipxfer("Restart", 7, inbuf);
+                    if (len == 7 && !memcmp(dp, "Back", 4)) goto restart;
+                }
+                println("Transfer failed at byte");
+                printnum(size - left);
+                return FAILED;
             }
             flush_uart_hard();
-            cipxfer("Restart", 7, inbuf, &len, &dp);
-            fclose(filehandle);
-            len = 0;
-            packetno = 0;
-            received = 0;
-            failcount++;
-            if (failcount > 5) goto failure;                        
-            goto restart;
+            if (previous) len = cipxfer("Get", 3, inbuf);
+            else len = cipxfer("Retry", 5, inbuf);
         }
-        
-        if (len && checksum(dp, len - 3) == 0)
+        len -= 3;
+        if (!len) break;
+        if (fwrite(filehandle, dp, len) != len)
         {
-            len -= 3;
-            received += len;
-            fwrite(filehandle, dp, len);
-            packetno++;
-            failcount = 0;
+            fclose(filehandle);
+            println("SD write failed at byte");
+            printnum(size - left);
+            return FAILED;
         }
-        else
-        {                
-doretry:
-            failcount++;
-            if (failcount > 5) goto failure;
-            flush_uart_hard();
-            cipxfer("Retry", 5, inbuf, &len, &dp);
-            goto retry;
-        }
-    } 
-    while (len != 0);
-
-    fclose(filehandle);
-    return 0;
-failure:
-    fclose(filehandle);
-    return 1;
+        left -= len;
+        packetno++;
+    }
+    if (fclose(filehandle))
+    {
+        println("SD close failed");
+        return FAILED;
+    }
+    return COMPLETE;
 }
 
 void main()
@@ -339,17 +356,18 @@ void main()
     const char *cipstart_postfix = "\",2048\r\n";
     const char *conffile         = "c:/sys/config/nextsync.cfg";
     char fn[256];
-    char inbuf[2048];
-    char scratch[2048];
+    unsigned char inbuf[BUFSIZE];
+    char scratch[288];
     unsigned char fnlen;
     unsigned long filelen;
-    unsigned char *dp;
+    unsigned char *dp = inbuf + 2;
+    unsigned char success = 0, skipped = 0;
     unsigned short len = 0;     
     unsigned char nextreg6;
     unsigned char nextreg7;
     char fastuart = 0;
-    char filehandle;
-    char retrycount;
+    unsigned char filehandle = 0;
+    unsigned char retrycount;
 	
 	scr_ct = *((char *)23692); // grab old value of screen counter
 
@@ -380,8 +398,13 @@ void main()
             goto terminate;
         }
         
-        fwrite(filehandle, fn, len);
-        fclose(filehandle);        
+        if (fwrite(filehandle, fn, len) != len)
+        {
+            fclose(filehandle);
+            conprint("Write failed\r");
+            goto terminate;
+        }
+        if (fclose(filehandle)) goto terminate;
         conprint("Ok\r");
         goto terminate;
     }
@@ -411,7 +434,7 @@ void main()
 #ifndef SYNCSLOW
         // Maybe we're already going fast?
         fastuart = 1;
-        setupuart(FAST_UART_MODE);
+        setupuart(fastmode());
         flush_uart_hard();
         if (atcmd("\r\n", "ERROR", 5, inbuf)) 
         {
@@ -436,12 +459,17 @@ void main()
         goto bailout;
 #endif
 
+#ifdef SYNCFAST
+    println(fastmode() == 13 ? "UART 1500000" : "UART 2000000");
+#elif defined(SYNCSLOW)
+    println("UART 115200");
+#else
+    println("UART 1152000");
+#endif
     atcmd("ATE0\r\n", "OK", 2, inbuf); // command echo off; if on, we might match server name as OK/ERROR/BUSY =)
 
     println("Connecting to ");
     println(fn);
-
-retryconnect:
 
     // Try disconnecting a few times just in case.
     retrycount = 10;
@@ -458,71 +486,65 @@ retryconnect:
     }
         
     println("Handshake..");
-    retrycount = 0;
-retryhandshake:
-    // Check server version/request protocol
-    cipxfer("Sync3", 5, inbuf, &len, &dp);
-
-    if (len < 9 || memcmp(dp, "NextSync3", 9) != 0)
-    {        
-        retrycount++;
-        if (retrycount < 5)
-        {
-            if (len == 0)
-            {
-                println("Retry connect..");
-                goto retryconnect;
-            }
-            flush_uart_hard();
-            println("Retry handshake..");
-            goto retryhandshake;
-        }
-        println("Server version mismatch");
-        dp[len] = 0;
-        println(dp);
-        printnum(len);
+    uart_errors = 0; // ignore transients while switching rates
+    for (retrycount = 0; retrycount <= MAX_RETRIES; ++retrycount)
+    {
+        len = cipxfer("Sync3", 5, inbuf);
+        if (len == 12 && !memcmp(dp, "NextSync3", 9)) break;
+        flush_uart_hard();
+    }
+    if (retrycount > MAX_RETRIES)
+    {
+        println("Handshake failed");
         goto closeconn;
     }
 
     println("Connected\r");
-    
-    do
-    {        
-
-        cipxfer("Next", 4, inbuf, &len, &dp);
-retrynext:
-        if (checksum(dp, len-3) == 0)
+    for (;;)
+    {
+        len = cipxfer("Next", 4, inbuf);
+        retrycount = 0;
+        while (len < 8 || len != 8 + dp[4] || dp[len - 1] ||
+               (!dp[4] && (dp[0] | dp[1] | dp[2] | dp[3])))
         {
-            filelen = ((unsigned long)dp[0] << 24) | ((unsigned long)dp[1] << 16) | ((unsigned long)dp[2] << 8) | (unsigned long)dp[3];        
-            fnlen = dp[4];
-            memcpy(fn, dp+5, fnlen);
-            fn[fnlen] = 0;
-            if (*fn)
+            if (++retrycount > MAX_RETRIES)
             {
-                println(fn);
-                if (transfer(fn, inbuf))
-                {
-                    println("Lost connection.");
-                    goto closeconn;
-                }
+                println("File header failed");
+                goto closeconn;
             }
-        }
-        else
-        {
             flush_uart_hard();
-            cipxfer("Retry", 5, inbuf, &len, &dp);
-            goto retrynext;
+            // A cached EOF or handshake means Next itself was lost.
+            if (len == 3 || (len == 12 && !memcmp(dp, "NextSync3", 9)))
+                len = cipxfer("Next", 4, inbuf);
+            else
+                len = cipxfer("Retry", 5, inbuf);
+        }
+        fnlen = dp[4];
+        if (!fnlen) break;
+        filelen = ((unsigned long)dp[0] << 24) | ((unsigned long)dp[1] << 16)
+                | ((unsigned long)dp[2] << 8) | dp[3];
+        memcpy(fn, dp + 5, fnlen);
+        fn[fnlen] = 0;
+        println(fn);
+        switch (transfer(fn, fnlen, inbuf, filelen))
+        {
+            case FAILED: goto closeconn;
+            // Next without EOF leaves this file pending on the server.
+            case SKIPPED: skipped = 1; break;
         }
     }
-    while (*fn != 0);
+    success = !skipped;
     
 closeconn:
+    if (uart_errors & 4) println("UART RX overflow");
+    if (uart_errors & 64) println("UART framing error");
     println("Shutting down..");
-    cipxfer("Bye", 3, inbuf, &len, &dp);
+    cipxfer("Bye", 3, inbuf);
     atcmd("AT+CIPCLOSE\r\n", "", 0, inbuf);
 bailout:
-    atcmd("AT+UART_CUR=115200,8,1,0,0\r\n", "", 0, inbuf); // restore uart speed
-    println("All done");
+    atcmd("AT+UART_CUR=115200,8,1,0,0\r\n", "", 0, inbuf);
+    if (success) println("All done");
+    else println("Sync incomplete");
     writenextreg(0x07, nextreg7); // restore cpu speed
     writenextreg(0x06, nextreg6); // restore turbo key & 50/60 switch
 	*((char *)23692) = scr_ct; // restore old value of scr_ct

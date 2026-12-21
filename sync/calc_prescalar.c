@@ -31,7 +31,11 @@ void calc_prescalar(int bps)
     int vid;
     for (vid = 0; vid < 8; vid++)
     {
-        printf("%5d, ", video_timing[vid] / bps_values[bps]);    
+        // Choose the divisor with the smallest error in the actual baud rate.
+        uint32_t clock = video_timing[vid], baud = bps_values[bps];
+        uint32_t div = clock / baud, remainder = clock % baud;
+        if (remainder * (div + 1) > (baud - remainder) * div) div++;
+        printf("%5u, ", div);
     }
     printf("// (%d) %d\n", bps, bps_values[bps]);
 }

@@ -28,6 +28,9 @@ class Connection:
     def settimeout(self, seconds):
         self.timeout = seconds
 
+    def setsockopt(self, level, option, value):
+        self.option = level, option, value
+
     def __enter__(self):
         return self
 
@@ -91,6 +94,28 @@ class ServerTests(unittest.TestCase):
                          [b"Error"] * 5 + [b"Nextsync 0.8 or later needed", b"Later"])
         self.assertFalse(server.SYNCPOINT.exists())
 
+    def test_restart_reduces_payload_for_legacy_clients(self):
+        self.file.write_bytes(bytes(range(256)) * 8)
+        packets = self.exchange(b"Sync3NextGetRestart", b"Get" * 9 + b"NextBye")
+        self.assertTrue(self.ok)
+        self.assertEqual(len(packets[2]) - 5, 1024)
+        self.assertEqual(len(packets[4]) - 5, 256)
+        self.assertEqual(b"".join(p[2:-3] for p in packets[4:-2]), self.file.read_bytes())
+
+    def test_repeated_retry_keeps_cached_bytes_and_reduces_next_get(self):
+        self.file.write_bytes(b"x" * 2048)
+        packets = self.exchange(b"Sync3NextGetRetryRetry" + b"Get" * 5 + b"NextBye")
+        self.assertTrue(self.ok)
+        self.assertEqual(packets[2:5], [packets[2]] * 3)
+        self.assertEqual(len(packets[5]) - 5, 256)
+        self.assertEqual(packets[5][-1], 1)
+
+    def test_no_endless_restarts_or_replays(self):
+        for loop in (b"GetRestart" * 4, b"Retry" * 9):
+            with self.subTest(loop=loop), self.assertRaises(ConnectionError):
+                self.exchange(b"Sync3Next" + loop)
+            self.assertFalse(server.SYNCPOINT.exists())
+
     def test_no_completion_without_eof_then_next(self):
         for sequence in (b"NextBye", b"GetNextBye", b"GetGetBye",
                          b"GetGetRestartNextBye", b"GetGet", b""):
@@ -110,7 +135,7 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.exchange(b"Sync3NextBye")[1][2:-3], bytes(5))
 
     def test_completed_file_survives_interruption_during_next_file(self):
-        server.SYNCPOINT.write_text("demo\nsecond\n")
+        server.SYNCPOINT.write_text("obsolete\n")
         Path("second").write_bytes(b"second")
         # The second Next confirms the first EOF. Lose the connection while
         # the second file is still in flight, before the end-of-list request.
@@ -139,9 +164,50 @@ class ServerTests(unittest.TestCase):
         for opts in (dict(flags=["-d"]), dict(flags=["-c"], host="192.0.2.2")):
             self.assertEqual(self.exchange(b"Sync3NextBye", **opts)[1][2:-3], bytes(5))
 
+    def test_legacy_history_survives_interruption_of_first_pending_file(self):
+        Path("HOME").mkdir()
+        Path("HOME/game.nex").write_bytes(b"old")
+        legacy = b"demo\r\nHOME\\game.nex\r\nobsolete\r\n"
+        server.SYNCPOINT.write_bytes(legacy)
+        stamp = server.SYNCPOINT.stat().st_mtime_ns
+        server.show_root(server.parse_args(["--bind", "127.0.0.1"]))
+        self.assertEqual(server.SYNCPOINT.read_bytes(), legacy)
+        self.file = Path("new")
+        self.file.write_bytes(b"new")
+        packets = self.exchange(b"Sync3NextGet")
+        self.assertEqual(packets[1][7:-3], b"/new")
+        self.assertFalse(self.ok)
+        self.assertEqual(set(server.load_checkpoint()["192.0.2.1 /"]), {"demo", "HOME/game.nex"})
+        self.assertEqual(self.sync(), b"/new")
+        self.assertEqual(self.exchange(b"Sync3NextBye")[1][2:-3], bytes(5))
+        backups = list(Path().glob(".syncpoint-*.legacy"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), legacy)
+        self.assertEqual(backups[0].stat().st_mtime_ns, stamp)
+        for opts in (dict(flags=["-d"]), dict(host="192.0.2.2")):
+            self.assertTrue(self.exchange(b"Sync3Next", **opts)[1][7:-3].endswith(b"/demo"))
+
+    def test_legacy_newer_file_and_forced_transfer_stay_pending(self):
+        server.SYNCPOINT.write_text("demo\n")
+        os.utime(server.SYNCPOINT, (1, 1))
+        self.sync()
+        server.SYNCPOINT.write_text("demo\n")
+        self.exchange(b"Sync3NextGet", flags=["-a"])
+        self.assertFalse(self.ok)
+        self.sync()
+
+    def test_broken_json_never_erases_history(self):
+        for doc in (b'{"version":', b'[]', b'{"version":2,"targets":{}}',
+                    b'{"version":1,"targets":{"192.0.2.1 /":[]}}'):
+            server.SYNCPOINT.write_bytes(doc)
+            with self.subTest(doc=doc), self.assertRaises(OSError):
+                self.exchange(b"Sync3Next")
+            self.assertEqual(server.SYNCPOINT.read_bytes(), doc)
+
     def test_legacy_and_deleted_paths(self):
         server.SYNCPOINT.write_text("demo\nobsolete\n")
-        self.sync()
+        self.assertEqual(self.exchange(b"Sync3NextBye")[1][2:-3], bytes(5))
+        self.assertTrue(self.ok)
         self.assertNotIn("obsolete", server.SYNCPOINT.read_text())
         self.file.unlink()
         self.exchange(b"Sync3NextBye")
@@ -281,7 +347,22 @@ class ServerTests(unittest.TestCase):
 
         self.assertEqual(server.serve(Listener(), options), 0)
         self.assertEqual(stalled.timeout, 2)
+        self.assertEqual(healthy.option, (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1))
         self.assertEqual(healthy.sent[2][2:-3], b"abc")
+
+    def test_final_silence_counted_as_waiting_for_client(self):
+        now = 0
+
+        def timeout():
+            nonlocal now
+            now += 30
+            raise TimeoutError
+
+        session = server.Session(Connection(b"Sync3NextGet", timeout), "192.0.2.1",
+                                 server.parse_args([]))
+        with patch.object(server.time, "monotonic", lambda: now), self.assertRaises(TimeoutError):
+            session.run()
+        self.assertEqual((session.max_wait, session.max_prepare, session.max_send), (30, 0, 0))
 
     def test_address_filter_and_single_session_failure(self):
         refused = Connection(b"Sync3NextGetGetNextBye")

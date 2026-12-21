@@ -43,7 +43,7 @@ openfail:
 	pop ix
     ret
 
-;extern void fclose(unsigned char handle);
+; Nonzero on close failure.
 _fclose::
     ld iy, (_osiy)
 	ld	hl, #2+0
@@ -51,6 +51,9 @@ _fclose::
 	ld	a, (hl) ; handle
     rst     #0x8
     .db     #0x9b
+    ld l, #0
+    ret nc
+    inc l
     ret
 
 ;extern unsigned short fread(unsigned char handle, unsigned char* buf, unsigned short bytes);
@@ -73,7 +76,7 @@ _fread::
 	pop	ix
 	ret
     
-;extern void fwrite(unsigned char handle, unsigned char* buf, unsigned short bytes);
+; Return the actual count from BC, or zero on error.
 _fwrite::
 	push	ix
 	ld	ix, #0
@@ -88,6 +91,11 @@ _fwrite::
 	ld	h,  6 (ix)
     rst     #0x8
     .db     #0x9e
+    ld hl, #0
+    jr c, writefailed
+    ld h, b
+    ld l, c
+writefailed:
 	pop	ix
 	ret
 

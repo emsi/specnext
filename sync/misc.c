@@ -15,7 +15,7 @@ void printversion()
 {
     conprint(
 	   //12345678901234567890123456789012
-		"NextSync 1.2 by Jari Komppa\r"
+		"NextSync 1.2+ by Jari Komppa\r"
 		"http://iki.fi/sol\r");
 }
 
@@ -85,7 +85,7 @@ void printnum(unsigned long v)
 unsigned char strinstr(char *a, char *b, unsigned short len, char blen)
 {
     if (!*b || !blen) return 1;
-    while (len)
+    while (len >= blen)
     {
         if (*a == *b)
         {            
