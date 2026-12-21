@@ -201,10 +201,10 @@ Use -c, -d or -e for a specific drive. Use -a after replacing an SD card or
 reusing an IP address. Metadata checks cannot detect a change that leaves
 all recorded metadata identical.
 
-A completed file requires a Get that receives the empty end-of-file packet
-followed by Next. Skipped files stay pending. New completions are saved when
-the client reaches the end of the list. An interrupted session can resend
-files on the next run. NextSync3 cannot confirm successful SD card writes.
+The client confirms a transfer by requesting the empty end-of-file packet
+and then sending Next. The server saves that file's checkpoint before
+sending another header. A disconnect leaves completed files recorded.
+Skipped and unfinished files stay pending. NextSync3 cannot confirm SD card writes.
 Check the destination if a write fails and use -a to retry.
 
     -a     Send all eligible files, keeping the ignore rules.

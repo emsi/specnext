@@ -109,6 +109,18 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.sync(), b"/demo")
         self.assertEqual(self.exchange(b"Sync3NextBye")[1][2:-3], bytes(5))
 
+    def test_completed_file_survives_interruption_during_next_file(self):
+        server.SYNCPOINT.write_text("demo\nsecond\n")
+        Path("second").write_bytes(b"second")
+        # The second Next confirms the first EOF. Lose the connection while
+        # the second file is still in flight, before the end-of-list request.
+        with self.assertRaises(ConnectionResetError):
+            self.exchange(b"Sync3NextGetGetNextGet", ConnectionResetError())
+        packets = self.exchange(b"Sync3NextGetGetNextBye")
+        self.assertEqual(packets[1][7:-3], b"/second")
+        self.assertTrue(self.ok)
+        self.assertEqual(self.exchange(b"Sync3NextBye")[1][2:-3], bytes(5))
+
     def test_empty_file_still_requires_get(self):
         self.file.write_bytes(b"")
         self.exchange(b"Sync3NextNextBye")

@@ -245,11 +245,18 @@ class Session:
                 complete = False
         if complete:
             self.known[source.path.as_posix()] = source.version
+            # Next confirms this file. A later disconnect must not undo it.
+            save_checkpoint(self.targets)
             self.completed += 1
             self.payload += source.size
+            log.info("Checkpointed %s", source.path)
         else:
             self.failures += 1
-            log.warning("Incomplete or changed file, will retry: %s", source.path)
+            if transfer.eof:
+                log.warning("Source changed, will retry: %s", source.path)
+            else:
+                log.warning("No end-of-file request for %s after %d data packets, will retry",
+                            source.path, transfer.number)
 
     def next_file(self):
         if self.finished:
@@ -269,14 +276,15 @@ class Session:
                 continue
             self.active = transfer
             if not transfer.unchanged():
-                self.finish_file()
+                transfer.stream.close()
+                self.active = None
+                self.failures += 1
+                log.warning("Source changed before transfer, will retry: %s", source.path)
                 continue
             log.info("Sending %s (%d bytes)", source.path, source.size)
             header = source.size.to_bytes(4, "big") + bytes([len(source.name)])
             return frame(header + source.name)
 
-        if self.completed:
-            save_checkpoint(self.targets)
         self.finished = True
         return frame(END)
 
@@ -323,7 +331,7 @@ class Session:
                 self.active.stream.close()
                 log.warning("Interrupted transfer: %s", self.active.source.path)
             if self.started and not self.finished:
-                log.warning("Session incomplete, new transfers were not checkpointed")
+                log.warning("Session incomplete, %d files checkpointed this session", self.completed)
             log.info("%d completed (%d file bytes), %d skipped, %d packets "
                      "(%d wire bytes), %d retries, %d restarts in %.2fs",
                      self.completed, self.payload, self.failures, self.packets,
