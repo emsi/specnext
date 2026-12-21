@@ -73,10 +73,21 @@ and recovery failures. They model ESP responses and OS calls. They cannot
 establish which fault occurred on a physical Next or reproduce actual
 signal quality, firmware scheduling, Wi-Fi latency or SD timing.
 
+## Opening the connection
+
+The initial 1.2+ build used the send-prompt timeout for TCP setup too.
+An 800 ms ESP response reproduced `Unable to connect` in all three commands
+before the first protocol request. Version 1.3 gives `AT+CIPSTART` twelve
+polling windows, roughly 5–6 seconds at 28 MHz. The client proceeds as soon
+as it sees `OK` and reports an explicit `ERROR` or `FAIL` immediately.
+There is no sleep between blocks. Normal send prompts still use one window.
+The server's socket timeout applies after TCP connection establishment.
+
 ## Checking a real Next
 
-1. Copy the new commands to the SD card's `/dot/` directory. Check for the
-   `NextSync 1.2+` banner and the requested UART rate.
+1. Keep a working command outside the update queue. Install one new command
+   in the SD card's `/dot/` directory and try it with the current server.
+   Check for the `NextSync 1.3` banner and the requested UART rate.
 2. Restart the updated server from the usual sync root with `-s`. Run
    `.sync` twice, keeping the same IP and drive. Look for `Checkpointed`
    after each completed file and zero pending on the second successful run.

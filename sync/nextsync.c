@@ -29,6 +29,9 @@ layers in play.
 
 #define TIMEOUT 20000
 #define TIMEOUT_FLUSHUART 10000
+// One poll window is about 0.5 s at 28 MHz. TCP setup can also involve
+// name resolution and SYN retransmissions. Keep the packet prompt fast.
+#define CONNECT_WINDOWS 12
 #define BUFSIZE 2048
 #define MAX_RETRIES 4
 
@@ -183,38 +186,53 @@ unsigned short bufinput(char *buf, unsigned short room)
     return size;
 }
 
-unsigned char atcmd(char *cmd, char *expect, char expectlen, char *buf)
+enum { AT_OK, AT_FAILED, AT_REJECTED, AT_TIMED_OUT };
+
+unsigned char atcmd_wait(char *cmd, char *expect, char expectlen, char *buf, unsigned char windows)
 {
     unsigned short len = 0, timeout = TIMEOUT, count, start;
     unsigned char retrycount = 5, l = 0;
+    unsigned char connecting = windows > 1;
     while (cmd[l])
     {
-        if (l == 255) return 1;
+        if (l == 255) return AT_FAILED;
         l++;
     }
 retryatcmd:
     flush_uart();
-    if (send(cmd, l)) return 1;
-    if (!expectlen) return 0;
-    while (timeout-- && len < BUFSIZE)
+    if (send(cmd, l)) return AT_FAILED;
+    if (!expectlen) return AT_OK;
+    while (len < BUFSIZE)
     {
+        // Continue waiting for the same response, without sending another
+        // CIPSTART or losing a partial token at the window boundary.
+        if (!--timeout)
+        {
+            if (!--windows) return AT_TIMED_OUT;
+            timeout = TIMEOUT;
+        }
         count = receive(buf + len, BUFSIZE - len);
         if (!count) continue;
         // Only newly received bytes and a possible partial match matter.
         // Our longest response token is ERROR (five characters).
         start = len > 4 ? len - 4 : 0;
         len += count;
-        if (strinstr(buf + start, expect, len - start, expectlen)) return 0;
+        if (strinstr(buf + start, expect, len - start, expectlen)) return AT_OK;
+        if (connecting && (strinstr(buf + start, "ERROR", len - start, 5) ||
+                           strinstr(buf + start, "FAIL", len - start, 4)))
+            return AT_REJECTED;
         if (strinstr(buf + start, "busy", len - start, 4))
         {
-            if (!retrycount--) return 1;
+            if (!retrycount--) return AT_FAILED;
             flush_uart_hard();
             len = 0;
             goto retryatcmd;
         }
-    }    
-    return 1;
+    }
+    return AT_FAILED;
 }
+
+#define atcmd(cmd, expect, size, buf) atcmd_wait(cmd, expect, size, buf, 1)
 
 // A reply may span several ESP indications, even between its two size bytes.
 // Return payload length plus checksum and sequence (>=3), or zero on failure.
@@ -479,14 +497,17 @@ void main()
     memcpy(scratch+19, fn, len);
     memcpy(scratch+19+len, cipstart_postfix, 9); // take care to copy the terminating zero
 
-    if (atcmd(scratch, "OK", 2, inbuf))
+    uart_errors = 0; // ignore transients while switching rates
+    len = atcmd_wait(scratch, "OK", 2, inbuf, CONNECT_WINDOWS);
+    if (len != AT_OK)
     {
-        println("Unable to connect");
+        if (len == AT_TIMED_OUT) println("ESP connect timeout");
+        else if (len == AT_REJECTED) println("ESP connect ERROR or FAIL");
+        else println("ESP send failed or busy");
         goto bailout;
     }
         
     println("Handshake..");
-    uart_errors = 0; // ignore transients while switching rates
     for (retrycount = 0; retrycount <= MAX_RETRIES; ++retrycount)
     {
         len = cipxfer("Sync3", 5, inbuf);
@@ -536,12 +557,12 @@ void main()
     success = !skipped;
     
 closeconn:
-    if (uart_errors & 4) println("UART RX overflow");
-    if (uart_errors & 64) println("UART framing error");
     println("Shutting down..");
     cipxfer("Bye", 3, inbuf);
     atcmd("AT+CIPCLOSE\r\n", "", 0, inbuf);
 bailout:
+    if (uart_errors & 4) println("UART RX overflow");
+    if (uart_errors & 64) println("UART framing error");
     atcmd("AT+UART_CUR=115200,8,1,0,0\r\n", "", 0, inbuf);
     if (success) println("All done");
     else println("Sync incomplete");

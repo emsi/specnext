@@ -46,6 +46,7 @@ def signature(info):
 class LegacyCheckpoint:
     data: bytes
     mtime_ns: int
+    targets: dict | None = None  # JSON preserved as the first line by v1.2
 
     def unchanged(self, sources):
         # Match the original server's filename + mtime rule. Never open
@@ -73,17 +74,29 @@ def load_checkpoint():
             modified = os.fstat(stream.fileno()).st_mtime_ns
     except FileNotFoundError:
         return {}
-    text = data.decode("utf-8-sig")
-    if not text.lstrip().startswith(("{", "[")) and "\0" not in text:
+    text = data.decode("utf-8-sig").lstrip()
+    if not text.startswith(("{", "[")) and "\0" not in text:
         return LegacyCheckpoint(data, modified)
     try:
-        doc = json.loads(text)
+        doc, end = json.JSONDecoder().raw_decode(text)
     except (ValueError, RecursionError) as exc:
         raise OSError(f"Cannot read {SYNCPOINT}, check or restore it: {exc}") from exc
     if not isinstance(doc, dict) or not isinstance(doc.get("targets"), dict):
         raise OSError(f"Invalid checkpoint structure in {SYNCPOINT}")
     if doc.get("version") != 1:
         raise OSError(f"Unsupported checkpoint version in {SYNCPOINT}")
+    tail = text[end:]
+    if tail.strip():
+        # The old server reads the one-line JSON as a filename, then writes
+        # that line back followed by its own list. These extra names have
+        # no device or success information. Keep only the JSON history.
+        lines = tail.splitlines()
+        if ("\n" in text[:end] or not tail.startswith(("\n", "\r\n"))
+                or not tail.endswith("\n") or any(
+                    not line or line.startswith(("{", "[", "/", "\\"))
+                    or any(ch in line for ch in '\0":') for line in lines[1:])):
+            raise OSError(f"Unexpected data after JSON in {SYNCPOINT}")
+        return LegacyCheckpoint(data, modified, doc["targets"])
     return doc["targets"]
 
 
@@ -251,13 +264,13 @@ class Session:
     def prepare(self):
         history = load_checkpoint()
         sources, self.failures = scan_files(self.options.drive)
-        if isinstance(history, LegacyCheckpoint):
+        if isinstance(history, LegacyCheckpoint) and history.targets is None:
             # Only the first target inherits the old, unscoped list.
             self.targets = {}
             previous = history.unchanged(sources)
         else:
-            self.targets = history
-            previous = history.get(self.target, {})
+            self.targets = history.targets if isinstance(history, LegacyCheckpoint) else history
+            previous = self.targets.get(self.target, {})
             if not isinstance(previous, dict):
                 raise OSError(f"Invalid history for {self.target} in {SYNCPOINT}")
         pending = []
@@ -275,8 +288,12 @@ class Session:
         if isinstance(history, LegacyCheckpoint):
             backup = history.backup()
             save_checkpoint(self.targets)
-            log.info("Imported %d unchanged files for %s from %s (backup %s)",
-                     len(self.known), self.target, SYNCPOINT, backup)
+            if history.targets is None:
+                log.info("Imported %d unchanged files for %s from %s (backup %s)",
+                         len(self.known), self.target, SYNCPOINT, backup)
+            else:
+                log.info("Recovered JSON history from %s (mixed-format backup %s)",
+                         SYNCPOINT, backup)
         elif previous != self.known:
             save_checkpoint(self.targets)
         log.info("%d pending files, %d bytes for %s", len(pending),
@@ -486,7 +503,7 @@ def parse_args(argv=None):
 
 
 def show_root(options):
-    log.info("NextSync server, protocol %s, per-file checkpoints, sync root %s",
+    log.info("NextSync server 1.3, protocol %s, per-file checkpoints, sync root %s",
              VERSION.decode(), Path.cwd())
     if options.bind == "0.0.0.0":
         try:

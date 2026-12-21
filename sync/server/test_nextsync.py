@@ -198,11 +198,29 @@ class ServerTests(unittest.TestCase):
 
     def test_broken_json_never_erases_history(self):
         for doc in (b'{"version":', b'[]', b'{"version":2,"targets":{}}',
+                    b'{"version":1,"targets":{}}garbage',
+                    b'{"version":1,"targets":{}}\n{"broken":\n',
                     b'{"version":1,"targets":{"192.0.2.1 /":[]}}'):
             server.SYNCPOINT.write_bytes(doc)
             with self.subTest(doc=doc), self.assertRaises(OSError):
                 self.exchange(b"Sync3Next")
             self.assertEqual(server.SYNCPOINT.read_bytes(), doc)
+
+    def test_old_server_appended_paths_after_json(self):
+        self.sync()
+        self.sync(host="192.0.2.2")
+        for newline in (b"\n", b"\r\n"):
+            with self.subTest(newline=newline):
+                original = server.load_checkpoint()
+                mixed = newline.join([server.SYNCPOINT.read_bytes(), b"demo", b"dot/syncfast", b""])
+                server.SYNCPOINT.write_bytes(mixed)
+                server.show_root(server.parse_args(["--bind", "127.0.0.1"]))
+                self.assertEqual(server.SYNCPOINT.read_bytes(), mixed)
+                Path("dot").mkdir(exist_ok=True)
+                Path("dot/syncfast").write_bytes(b"untested")
+                self.assertEqual(self.exchange(b"Sync3Next")[1][7:-3], b"/dot/syncfast")
+                self.assertEqual(server.load_checkpoint(), original)
+                self.assertIn(mixed, [p.read_bytes() for p in Path().glob(".syncpoint-*.legacy")])
 
     def test_legacy_and_deleted_paths(self):
         server.SYNCPOINT.write_text("demo\nobsolete\n")

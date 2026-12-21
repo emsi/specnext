@@ -1,4 +1,4 @@
-NextSync 1.2+
+NextSync 1.3
 by Jari Komppa 2020
 http://iki.fi/sol
 
@@ -85,8 +85,10 @@ DESKTOP SIDE SETUP
 
 ZX SPECTRUM NEXT SIDE SETUP
 
-5. Copy sync, syncslow and syncfast from build/dot/ to the SD card's
-   /dot/ directory. The updated commands print NextSync 1.2+ and the
+5. Copy the desired commands from build/dot/ to the SD card's /dot/
+   directory. When updating over Wi-Fi, leave one working command out
+   of the transfer and use it to fetch the others. A running command
+   may be locked. The updated commands print NextSync 1.3 and the
    requested UART baud rate when connecting.
    
 6. Make sure the WIFI module is working on the next. If you've never
@@ -137,7 +139,10 @@ Troubleshooting
     - Try syncslow instead of sync. 
       syncslow is a fallback version which uses the standard uart speed.
 
-"Unable to connect"
+"ESP connect timeout" or "ESP connect ERROR or FAIL"
+    - Timeout means the ESP did not finish TCP setup in time. ERROR or
+      FAIL means it explicitly reported a failure. Older builds display
+      "Unable to connect" for both cases.
     - Is the server running?
     - Is the server ip/name correct?
     - Is the server on the same network?
@@ -145,8 +150,13 @@ Troubleshooting
     - Is the Next's wifi configured to be on the same network?
     - The server name is stored in c:/sys/config/nextsync.cfg
 
+"ESP send failed or busy"
+    - The UART could not send the connection command, the ESP stayed
+      busy, or its response filled the receive buffer. Try .syncslow.
+
 "Handshake failed"
-    - Use the same version of server and .sync
+    - Check that the server supports NextSync3. Versions 1.2 and 1.3
+      of the dot commands use the same protocol.
     - Try syncslow.
     - If you do and still get this, something is seriously wrong.
       This is the first actual communication between the next and
@@ -207,8 +217,10 @@ list as a hidden .syncpoint-*.legacy file and writes JSON before sending
 the first header. The old list cannot prove that the SD writes succeeded
 or identify the device. Use --allow to select the intended Next or -a
 to disregard the list. Avoid alternating server versions in one directory.
-The old server cannot read JSON. Repair or restore damaged JSON before
-restarting the server.
+The old server treats the JSON line as a filename and may append plain
+filenames to it. Version 1.3 backs up that mixed file, recovers the JSON
+and ignores the appended names. A file sent only by the old server may
+therefore be offered again. Repair or restore damaged JSON before startup.
 
 Changing client IP or selecting a different drive prefix starts a separate
 history. The default prefix / cannot distinguish the Next's current drives.
@@ -219,7 +231,7 @@ all recorded metadata identical.
 The client confirms a transfer by requesting the empty end-of-file packet
 and then sending Next. The server saves that file's checkpoint before
 sending another header. A disconnect leaves completed files recorded.
-Skipped and unfinished files stay pending. The 1.2+ commands check the
+Skipped and unfinished files stay pending. The 1.3 commands check the
 file size, SD write counts and close status before confirming. Earlier
 clients may confirm failed writes. Use -a if you suspect that happened.
 
@@ -343,13 +355,13 @@ Retry:
 next:"Retry"
 server: resend previous response with its original packet number
 - Note that this can also happen after 'Next' packet.
-- The 1.2+ client makes at most four recovery attempts per packet.
+- The 1.3 client makes at most four recovery attempts per packet.
   The server permits eight consecutive replays of a cached response.
 
 Restart:
 next:"Restart"
 server: "Back"
-- The 1.2+ client first tries to recover the expected packet in place.
+- The 1.3 client first tries to recover the expected packet in place.
   It permits one whole-file restart per file after persistent mismatch.
   The server rewinds the file and permits up to three restarts per file
   for compatibility with older clients.

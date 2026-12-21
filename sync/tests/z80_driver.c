@@ -20,6 +20,7 @@ static uint64_t cycles, arrival, last_request, max_gap, tx_done;
 static FILE *file;
 static const char *path, *fault;
 static int writes, requests, gets_sent, opens, lost;
+static unsigned connects;
 static unsigned peak;
 #define get(r) z80ex_get_reg(cpu, reg##r)
 #define set(r, v) z80ex_set_reg(cpu, reg##r, (v))
@@ -184,11 +185,21 @@ static void write_port(Z80EX_CONTEXT *cpu, word port, byte val, void *ctx) {
                 lost = 1;
             } else text("\r\nOK\r\n> ");
         }
+        else if (!strcmp(tx, "AT+CIPSTART=\"TCP\",\"192.0.2.10\",2048\r\n")) {
+            assert(++connects == 1);
+            if (!strcmp(fault, "connect-error")) text("\r\nERROR\r\n");
+            else if (!strcmp(fault, "connect-fail")) text("\r\nFAIL\r\n");
+            else if (strcmp(fault, "connect-silence")) {
+                text("\r\nCONNECT\r\n\r\nOK\r\n");
+                if (!strcmp(fault, "connect-delay")) arrival += 3 * clock_hz;
+            }
+        }
         else if (sscanf(tx, "AT+UART_CUR=%u", &rate) == 1) {
             ticks = (10 * clock_hz + rate / 2) / rate;
             text("\r\nOK\r\n");
         } else if (!strcmp(tx, "\r\n") || !strcmp(tx, "AT+CIPCLOSE\r\n")) text("\r\nERROR\r\n");
-        else text("\r\nOK\r\n");
+        else if (!strcmp(tx, "ATE0\r\n")) text("\r\nOK\r\n");
+        else { fprintf(stderr, "Unexpected ESP command %s\n", tx); exit(2); }
     }
     used = 0;
 }
@@ -222,7 +233,7 @@ static void service(Z80EX_CONTEXT *cpu, int pc) {
                 if (!strcmp(fault, "close")) af |= 1;
             }
             break;
-        case 0x9d: memcpy(mem + hl, "host", 4); set(BC, 4); break;
+        case 0x9d: memcpy(mem + hl, "192.0.2.10", 10); set(BC, 10); break;
         case 0x9e:
             assert(file && hl + bc <= sizeof mem);
             if (++writes == 2 && !strcmp(fault, "short")) --bc;
@@ -269,7 +280,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "\nopens=%d writes=%d requests=%d peak_rx=%u cycles=%llu "
             "baud=%u divisor=%u max_gap=%.4f\n", opens, writes, requests, peak,
             (unsigned long long)cycles, link_rate, link_divisor, (double)max_gap / clock_hz);
-    assert(!file);
+    assert(!file && connects == 1);
     z80ex_destroy(cpu);
     return 0;
 }

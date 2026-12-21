@@ -55,6 +55,7 @@ class DotTests(unittest.TestCase):
                         process.wait()
                         raise
             self.assertEqual(process.returncode, 0, log)
+            self.assertIn("NextSync 1.3", log)
             self.assertEqual(server.SYNCPOINT.exists(), ok or fault == "open", log)
             if ok:
                 self.assertEqual(dst.read_bytes(), data, log)
@@ -64,6 +65,26 @@ class DotTests(unittest.TestCase):
             else:
                 self.assertIn("Sync incomplete", log)
             return ok, session, log
+
+    def test_tcp_setup_has_its_own_timeout(self):
+        for variant in ("sync", "syncfast", "syncslow"):
+            with self.subTest(variant=variant):
+                ok, session, log = self.transfer(variant, "connect-delay")
+                self.assertTrue(ok, log)
+                self.assertIn("192.0.2.10", log)
+                self.assertEqual(session.retries, 0)
+        for fault in ("connect-error", "connect-fail", "connect-silence"):
+            with self.subTest(fault=fault):
+                ok, session, log = self.transfer("sync", fault)
+                self.assertFalse(ok, log)
+                self.assertEqual(session.packets, 0)
+                elapsed = int(log.split("cycles=")[1].split()[0]) / 28_000_000
+                if fault == "connect-silence":
+                    self.assertIn("ESP connect timeout", log)
+                    self.assertTrue(4 < elapsed < 7, log)
+                else:
+                    self.assertIn("ESP connect ERROR or FAIL", log)
+                    self.assertLess(elapsed, 1, log)
 
     def test_video_clocks_and_uart_rates(self):
         clocks = [28000000, 28571429, 29464286, 30000000, 31000000, 32000000, 33000000, 27000000]
