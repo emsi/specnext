@@ -64,6 +64,7 @@ emu/
 playflx/ref/
 playflx/sync/
 playfli/sync/
+/sync/build/
 *.raw
 dt/sync/nextsync.py
 dt/sync/
