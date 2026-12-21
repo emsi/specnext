@@ -14,11 +14,8 @@ useful for non-developer users of the Next.
 NextSync consists of two parts: server running on a desktop machine
 and a "dot" command running on the next itself.
 
-The server is implemented in Python 3, and as such should work on any
-platform that runs Python (windows, mac, linux, bsd, probably your
-fridge).
-
-
+The standalone NextSync3 server requires Python 3.11 or newer. It uses
+only the standard library. The executable script can also run through uv.
 
 Usage concept
 -------------
@@ -61,39 +58,28 @@ Step By Step Setup
 
 DESKTOP SIDE SETUP
 
-1.  Copy the specnext.py to the directory on your machine which you
-    desire to represent the "root" of the Next's filesystem (i.e, the
-    sd card). You may also want to copy the syncignore.txt.
-    syncignore.txt contains filenames and file masks you don't want
-    to sync. The default ignores .bak files as well as the server
-    itself.    
+1. Choose a directory containing only files intended for the Next.
+   Run the server from this directory. The script can live elsewhere.
+   You can copy server/syncignore.txt here and adjust the exclusions.
 
-2.  Install python 3 if you don't have it (python.org)
+2. Start the server with Python 3.11 or later. On Linux you can run
 
-3.  Run the server specnext.py. It should show something like the
-    following:
+       python3 /path/to/specnext/sync/server/nextsync.py
 
-        NextSync server, protocol version NextSync3
-        by Jari Komppa 2020
+   With uv installed, you can invoke the executable directly.
 
-        Running on host: 
-            DESKTOP-NEW2020
-        IP addresses:
-            192.168.56.1
-            192.168.1.225
-        Primary IP:
-            192.168.1.225
+       /path/to/specnext/sync/server/nextsync.py
 
-        Note: Using C:\specnext\nextsync as sync root
-        Note: Sync point file syncpoint.dat not found, syncing all files regardless of timestamp.
-        Warning: Ready to sync 48 files, 471.53 kilobytes.
+3. Check the printed sync root and eligible file count before connecting.
+   The server calculates the pending file count for each client when the
+   client requests its first file.
 
-        2020-05-18 22:02:55 | NextSync listening to port 2048
+4. By default the server listens on all IPv4 interfaces on TCP port 2048.
+   The protocol has no authentication or encryption. Use a trusted network.
+   This example selects a local interface and accepts one Next by IP.
 
-4. Take heed of the warnings printed. If the root directory is wrong or 
-   you're seeing a massive amount of data to be synced, you may have
-   run the server in a wrong directory.
-   
+       nextsync.py --bind 192.168.1.10 --allow 192.168.1.20
+
 5. Your operating system may ask if you want to let the server
    use the network. Local area network access is sufficient.   
 
@@ -124,11 +110,10 @@ ZX SPECTRUM NEXT SIDE SETUP
 Now you can add/modify files to the server directory (or, more likely, a 
 subdirectory) and run .sync again. Note that you don't need to close the server.
     
-The server only sends new files. To force sync of everything, delete
-the syncpoint.dat file that the server creates.
-    
-To close the server, either just close its window, or hit control-break.
-Control-c doesn't seem to work, at least in windows.
+Normally the server sends new and changed files. Use -a to resend all
+eligible files. Removing syncpoint.dat resets history for all clients.
+
+Use Ctrl+C to stop the server.
 
 If you're having problems, try syncslow.
 If you're NOT having problems, try syncfast.   
@@ -154,8 +139,7 @@ Troubleshooting
     - Is the server running?
     - Is the server ip/name correct?
     - Is the server on the same network?
-    - Is the server at "NextSync listening to port 2048"?
-      If your transfer hung for some reason, restart server.
+    - Is the server listening on port 2048? Check --bind and --allow.
     - Is the Next's wifi configured to be on the same network?
     - The server name is stored in c:/sys/config/nextsync.cfg
 
@@ -171,25 +155,14 @@ Troubleshooting
       otherwise, write protected, broken or something else went wrong.
     - While nextsync tries to create directories, this doesn't always work
       out. If the destination directory doesn't exist, it may lead to this error.
+    - The server keeps an unopened file pending for the next sync.
 
-Python error:
-    Traceback (most recent call last):
-       File "... nextsync.py", line 198, in <module>
-         main()
-       File "... nextsync.py", line 100, in main
-         hostinfo = socket.gethostbyname_ex(socket.gethostname())
-    UnicodeDecodeError: 'utf-8' codec can't decode byte ... in position ...
+Transfer hangs
 
-    - You're running Windows and your host name has non-ascii characters.
-      This is a known python issue from 2016. Either rename your computer,
-      (since hostnames shouldn't actually include non-ascii characters like
-      umlauts) or you can try setting the PYTHONLEGACYWINDOWSFSENCODING 
-      environment variable to 1.
-      
-Transfer hangs:
-    - I've seen this happen rarely. Restart the next and the server,
-      and try syncing again. If you see a lot of these, try either the
-      safe packet size option for the server (-s flag), or try syncslow.
+    The server closes a stalled connection after 30 seconds. Use --timeout
+    to select a positive number of seconds up to 86400. The server keeps
+    listening after a failed connection unless started with -o.
+    Use -v to log each request and response size.
 
 A lot of retries/restarts:
     - Try syncslow. Alternatively (or in addition), you can try running
@@ -215,34 +188,46 @@ Nothing here helps:
 Server options
 --------------
 
-The server creates syncpoint.dat file which it uses to detect new files to sync.
-The file contains list of files synced, so even if you manage to create
-files that are older, they will be synced. All known files that are newer
-than the syncpoint file are also synced.
+The server stores per-file metadata in syncpoint.dat as JSON. It compares
+size, timestamps and file identity with the last completed transfer for
+each client IPv4 address and drive prefix. It replaces the file atomically.
+A legacy filename list or malformed JSON has no reliable per-file history.
+The first sync resends all eligible files and builds fresh history. Avoid
+alternating old and new servers in the same directory.
 
-To force sync all of the files (once), delete the syncpoint.dat file.
+Changing client IP or selecting a different drive prefix starts a separate
+history. The default prefix / cannot distinguish the Next's current drives.
+Use -c, -d or -e for a specific drive. Use -a after replacing an SD card or
+reusing an IP address. Metadata checks cannot detect a change that leaves
+all recorded metadata identical.
 
-If you want to always sync all of the files for whatever reason
-(maybe you're running a specnext copyparty or something?) you can
-tell the server to ignore the syncpoint by saying:
+A completed file requires a Get that receives the empty end-of-file packet
+followed by Next. Skipped files stay pending. New completions are saved when
+the client reaches the end of the list. An interrupted session can resend
+files on the next run. NextSync3 cannot confirm successful SD card writes.
+Check the destination if a write fails and use -a to retry.
 
-nextsync.py -a
+    -a     Send all eligible files, keeping the ignore rules.
+    -o     Serve one allowed connection. Exit with status 1 on an incomplete
+           session or a transfer failure and 0 on success.
+    -v     Include packet details in the log.
 
-By default the server keeps running, but if you want to run only one
-sync cycle and quit, you can do:
+Put one path or wildcard pattern per line in syncignore.txt. Paths are
+relative to the sync root. For example, these patterns exclude a directory
+and two kinds of backup files.
 
-nextsync.py -o
+    build
+    *.bak
+    *~
 
-To make the server ignore some files and never sync them, add the filenames
-(or file masks) to the syncignore.txt file. For example:
+Both build and build/ exclude the directory and its contents. Patterns match
+the entire relative path, including any slashes. The server always skips
+itself, syncignore.txt, syncpoint.dat, dotfiles, hidden directories beginning
+with a dot, symbolic links and non-regular files.
 
-    syncignore.txt
-    
-tells the server not to sync the 'syncignore.txt' file.
-    
-    *.py
-    
-tells the serer not to sync any files with the .py extension.
+Target paths use UTF-8. The 255-byte limit includes the drive prefix. The
+Next must support the characters used. Files of 4 GiB or more and paths
+that cannot be represented are skipped with a warning.
 
 The server names the filenames it sends as /foo/bar, meaning if you run
 sync from a different drive (should you have several), the sync will
@@ -340,7 +325,7 @@ server: [up to 1455 bytes; up to 1024 by default, up to 256 in safe mode]
 
 Retry:
 next:"Retry"
-server: resend previous payload
+server: resend previous response with its original packet number
 - Note that this can also happen after 'Next' packet.
 - Retrying happens forever
 
@@ -353,6 +338,8 @@ server: "Back"
 next: "Sync", "Sync1", "Sync2"
 server: "Nextsync 0.8 or later needed"
 - For older protocol versions, the error string is sent
+- Bare "Sync" also starts "Sync3". The server waits for the next byte
+  until the socket times out or the client closes its sending side.
 
 next: "Bye"
 server: "Later"

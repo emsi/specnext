@@ -4,284 +4,411 @@
 # dependencies = []
 # ///
 
-# Part of Jari Komppa's zx spectrum next suite 
+# Part of Jari Komppa's zx spectrum next suite
 # https://github.com/jarikomppa/specnext
-# released under the unlicense, see http://unlicense.org 
-# (practically public domain) 
+# released under the unlicense, see http://unlicense.org
 
-import datetime
+import argparse
+from dataclasses import dataclass
 import fnmatch
-import glob
+import ipaddress
+import json
+import logging
 import os
+from pathlib import Path
 import socket
-import struct
-import sys
+import stat
+import tempfile
 import time
+from typing import BinaryIO
 
-PORT = 2048    # Port to listen on (non-privileged ports are > 1023)
-VERSION3 = "NextSync3"
-VERSION = "NextSync4"
-IGNOREFILE = "syncignore.txt"
-SYNCPOINT = "syncpoint.dat"
-MAX_PAYLOAD = 1024
+PORT = 2048
+VERSION = b"NextSync3"
+IGNOREFILE = Path("syncignore.txt")
+SYNCPOINT = Path("syncpoint.dat")
+SCRIPT = Path(__file__).resolve()
+COMMANDS = (b"Sync1", b"Sync2", b"Sync3", b"Next", b"Neex", b"Get", b"Gee",
+            b"Retry", b"Restart", b"Bye")
+INITIALS = {cmd[0] for cmd in COMMANDS}
+END = bytes(5)
+log = logging.getLogger("nextsync")
 
-# If you want to be really safe (but transfer slower), use this:
-#MAX_PAYLOAD = 256
 
-# The next uart has a buffer of 512 bytes; sending packets of 256 bytes will always
-# fit and there won't be any buffer overruns. However, it's much slower.
+def signature(info):
+    # Compare against the actual source version, never the end of the session.
+    return [info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_dev, info.st_ino]
 
-opt_drive = '/'
-opt_always_sync = False
-opt_sync_once = False
 
-def update_syncpoint(knownfiles):
-    with open(SYNCPOINT, 'w') as f:
-        for x in knownfiles:
-            f.write(f"{x}\n")
+def load_checkpoint():
+    try:
+        with SYNCPOINT.open(encoding="utf-8") as stream:
+            doc = json.load(stream)
+    except FileNotFoundError:
+        return {}
+    except (ValueError, RecursionError):
+        doc = None
+    if not isinstance(doc, dict) or not isinstance(doc.get("targets"), dict):
+        log.warning("Legacy or invalid %s, sending all eligible files again", SYNCPOINT)
+        return {}
+    if doc.get("version") != 1:
+        raise OSError(f"Unsupported checkpoint version in {SYNCPOINT}")
+    return doc["targets"]
 
-def agecheck(f):
-    if not os.path.isfile(SYNCPOINT):
-        return False
-    ptime = os.path.getmtime(SYNCPOINT)
-    mtime = os.path.getmtime(f)
-    if mtime > ptime:
-        return False
-    return True
 
-def getFileList():
-    knownfiles = set()
-    if not opt_always_sync and os.path.isfile(SYNCPOINT):
-        with open(SYNCPOINT) as f:
-            knownfiles = set(f.read().splitlines())
-    ignorelist = []
-    if os.path.isfile(IGNOREFILE):
-        with open(IGNOREFILE) as f:
-            ignorelist = f.read().splitlines()
+def save_checkpoint(targets):
+    # A failed write must leave the previous checkpoint intact.
+    stream = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=".",
+                                         prefix=".syncpoint-", delete=False)
+    tmp = Path(stream.name)
+    try:
+        with stream:
+            json.dump({"version": 1, "targets": targets}, stream, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        tmp.replace(SYNCPOINT)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+@dataclass
+class Source:
+    path: Path
+    name: bytes
+    version: list[int]
+
+    @property
+    def size(self):
+        return self.version[0]
+
+
+def scan_files(drive):
+    try:
+        patterns = IGNOREFILE.read_text(encoding="utf-8-sig").splitlines()
+    except FileNotFoundError:
+        patterns = []
+    patterns = [p.replace("\\", "/").rstrip("/") for p in patterns if p]
+
+    def excluded(path):
+        return (path.name.startswith(".") or path.is_symlink()
+                or path in (SYNCPOINT, IGNOREFILE)
+                or any(fnmatch.fnmatch(path.as_posix(), p) for p in patterns))
+
     files = []
-    for path in glob.iglob("**", recursive=True):
-        if not os.path.isfile(path) or os.path.samefile(path, __file__):
-            continue
-        if any(fnmatch.fnmatch(path, pattern) for pattern in ignorelist):
-            continue
-        if path in knownfiles and agecheck(path):
-            continue
-        files.append([path, os.path.getsize(path)])
-    return files
+    failures = 0
+    script_info = SCRIPT.stat()
 
-def timestamp():
-    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    def scan_error(exc):
+        nonlocal failures
+        failures += 1
+        log.warning("Skipping unreadable path: %s", exc)
 
-def sendpacket(conn, payload, packetno):
-    checksum0 = 0 # random.choice([0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1]) # 5%
-    checksum1 = 0
-    # packetno -= random.choice([0]*99+[1]) # 1%
-    for x in payload:
-        checksum0 = (checksum0 ^ x) & 0xff
-        checksum1 = (checksum1 + checksum0) & 0xff
-    packet = ((len(payload)+5).to_bytes(2, byteorder="big")
-        + payload
-        + (checksum0 & 0xff).to_bytes(1, byteorder="big")
-        + (checksum1 & 0xff).to_bytes(1, byteorder="big")
-        + (packetno & 0xff).to_bytes(1, byteorder="big"))
-    conn.sendall(packet)
-    print(f'{timestamp()} | Packet sent: {len(packet)} bytes, payload: {len(payload)} bytes, checksums: {checksum0}, {checksum1}, packetno: {packetno & 0xff}')
-          
-def warnings():
-    print()
-    print(f"Note: Using {os.getcwd()} as sync root")
-    if not os.path.isfile(IGNOREFILE):
-        print(f"Warning! {IGNOREFILE} not found. Only the server script is automatically excluded.")
-    if not os.path.isfile(SYNCPOINT):
-        print(f"Note: Sync point file {SYNCPOINT} not found, syncing all files regardless of timestamp.")
-    initial = getFileList()
-    total = 0
-    for x in initial:
-        total += x[1]
-    severity = ""
-    if len(initial) < 10 and total < 100000:
-        severity ="Note"
-    elif len(initial) < 100 and total < 1000000:
-        severity = "Warning"
-    else:
-        severity = "WARNING"
-    print(f"{severity}: Ready to sync {len(initial)} files, {total/1024:.2f} kilobytes.")
-    print()
+    for folder, dirs, names in os.walk(".", onerror=scan_error):
+        root = Path(folder)
+        # Prune ignored directories before descending into them.
+        dirs[:] = sorted(d for d in dirs if not excluded(root / d))
+        for filename in sorted(names):
+            path = root / filename
+            if excluded(path):
+                continue
+            try:
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or os.path.samestat(info, script_info):
+                    continue
+                relative = path.as_posix()
+                if "\\" in relative:
+                    raise ValueError("ambiguous path separator")
+                name = (drive + relative).encode("utf-8")
+                if len(name) > 255:
+                    raise ValueError("target name exceeds 255 bytes")
+                if info.st_size >= 2**32:
+                    raise ValueError("file is too large for NextSync3")
+                files.append(Source(path, name, signature(info)))
+            except (OSError, ValueError) as exc:
+                failures += 1
+                log.warning("Skipping %s: %s", path, exc)
+    return files, failures
+
+
+def commands(conn):
+    """Split the TCP byte stream into complete NextSync requests."""
+    pending = b""
+    while True:
+        try:
+            chunk = conn.recv(1024)
+        except TimeoutError:
+            if pending == b"Sync":
+                yield pending  # Legacy command, also a prefix of Sync3.
+            raise
+        if not chunk:
+            if pending == b"Sync":
+                yield pending
+            return
+        pending += chunk
+        while pending:
+            command = next((c for c in COMMANDS if pending.startswith(c)), None)
+            if command is not None:
+                pending = pending[len(command):]
+                yield command
+            elif any(c.startswith(pending) for c in COMMANDS):
+                break
+            else:
+                # The protocol has no separator. Discard a malformed request
+                # up to the next possible command, without decoding UART noise.
+                end = 1
+                while end < len(pending) and pending[end] not in INITIALS:
+                    end += 1
+                pending = pending[end:]
+                yield b"?"
+
+
+def frame(payload, number=0):
+    xor = total = 0
+    for byte in payload:
+        xor ^= byte
+        total += xor
+    return ((len(payload) + 5).to_bytes(2, "big") + payload
+            + bytes((xor, total & 255, number & 255)))
+
+
+@dataclass
+class Transfer:
+    source: Source
+    stream: BinaryIO
+    number: int = 0
+    eof: bool = False
+
+    def unchanged(self):
+        return (signature(os.fstat(self.stream.fileno())) == self.source.version
+                and signature(self.source.path.lstat()) == self.source.version)
+
+    def get(self, limit):
+        remaining = self.source.size - self.stream.tell()
+        size = min(limit, remaining)
+        data = self.stream.read(size)
+        if len(data) != size or (not size and not self.unchanged()):
+            raise OSError(f"Source changed during transfer: {self.source.path}")
+        self.eof = not data
+        packet = frame(data, self.number)
+        self.number += 1
+        return packet
+
+    def restart(self):
+        self.stream.seek(0)
+        self.number = 0
+        self.eof = False
+
+
+class Session:
+    def __init__(self, conn, host, options):
+        self.conn = conn
+        self.options = options
+        self.target = f"{host} {options.drive}"
+        self.started = self.finished = False
+        self.active = None
+        self.last = None
+        self.failures = self.completed = self.payload = 0
+        self.packets = self.wire_bytes = self.retries = self.restarts = 0
+
+    def prepare(self):
+        self.targets = load_checkpoint()
+        previous = self.targets.get(self.target, {})
+        if not isinstance(previous, dict):
+            previous = {}
+        sources, self.failures = scan_files(self.options.drive)
+        pending = []
+        self.known = {}
+        for source in sources:
+            key = source.path.as_posix()
+            if not self.options.always and previous.get(key) == source.version:
+                self.known[key] = source.version
+            else:
+                pending.append(source)
+
+        # Drop deleted files and invalidate old entries before the client can
+        # truncate them, even if a forced re-transfer is interrupted.
+        self.targets[self.target] = self.known
+        if previous != self.known:
+            save_checkpoint(self.targets)
+        log.info("%d pending files, %d bytes for %s", len(pending),
+                 sum(s.size for s in pending), self.target)
+        self.pending = iter(pending)
+        self.started = True
+
+    def finish_file(self):
+        transfer = self.active
+        self.active = None
+        source = transfer.source
+        with transfer.stream:
+            try:
+                complete = transfer.eof and transfer.unchanged()
+            except OSError:
+                complete = False
+        if complete:
+            self.known[source.path.as_posix()] = source.version
+            self.completed += 1
+            self.payload += source.size
+        else:
+            self.failures += 1
+            log.warning("Incomplete or changed file, will retry: %s", source.path)
+
+    def next_file(self):
+        if self.finished:
+            return frame(END)
+        if not self.started:
+            self.prepare()
+        if self.active:
+            # The Next also sends Next when opening the destination failed.
+            # Only Next after the empty Get response indicates completion.
+            self.finish_file()
+        for source in self.pending:
+            try:
+                transfer = Transfer(source, source.path.open("rb"))
+            except OSError as exc:
+                self.failures += 1
+                log.warning("Skipping %s: %s", source.path, exc)
+                continue
+            self.active = transfer
+            if not transfer.unchanged():
+                self.finish_file()
+                continue
+            log.info("Sending %s (%d bytes)", source.path, source.size)
+            header = source.size.to_bytes(4, "big") + bytes([len(source.name)])
+            return frame(header + source.name)
+
+        if self.completed:
+            save_checkpoint(self.targets)
+        self.finished = True
+        return frame(END)
+
+    def send(self, packet):
+        self.conn.sendall(packet)
+        self.wire_bytes += len(packet)
+        self.packets += 1
+        log.debug("Sent packet %d, %d bytes", packet[-1], len(packet))
+
+    def run(self):
+        self.conn.settimeout(self.options.timeout)
+        connected = False
+        start = time.monotonic()
+        try:
+            for cmd in commands(self.conn):
+                log.debug("Request %r", cmd)
+                if cmd == b"Bye":
+                    self.send(frame(b"Later"))
+                    break
+                if cmd in (b"Sync", b"Sync1", b"Sync2"):
+                    self.send(frame(b"Nextsync 0.8 or later needed"))
+                    continue
+                if cmd == b"Sync3" and not self.started:
+                    connected = True
+                    packet = frame(VERSION)
+                elif cmd == b"Retry" and self.last is not None:
+                    self.retries += 1
+                    packet = self.last
+                elif connected and cmd in (b"Next", b"Neex"):
+                    packet = self.next_file()
+                elif self.active and cmd in (b"Get", b"Gee"):
+                    packet = self.active.get(self.options.payload)
+                elif self.active and cmd == b"Restart":
+                    self.restarts += 1
+                    self.active.restart()
+                    packet = frame(b"Back")
+                else:
+                    self.send(frame(b"Error"))
+                    continue
+                self.send(packet)
+                self.last = packet
+        finally:
+            if self.active:
+                self.active.stream.close()
+                log.warning("Interrupted transfer: %s", self.active.source.path)
+            if self.started and not self.finished:
+                log.warning("Session incomplete, new transfers were not checkpointed")
+            log.info("%d completed (%d file bytes), %d skipped, %d packets "
+                     "(%d wire bytes), %d retries, %d restarts in %.2fs",
+                     self.completed, self.payload, self.failures, self.packets,
+                     self.wire_bytes, self.retries, self.restarts, time.monotonic() - start)
+        return self.finished and not self.failures
+
+
+def serve(listener, options):
+    while True:
+        try:
+            conn, (host, port) = listener.accept()
+        except ConnectionAbortedError:
+            continue
+        with conn:
+            if options.allow and host != options.allow:
+                log.warning("Refusing connection from %s", host)
+                continue
+            log.info("Connected by %s:%d", host, port)
+            try:
+                success = Session(conn, host, options).run()
+            except TimeoutError:
+                log.warning("Connection timed out after %g seconds", options.timeout)
+                success = False
+            except (OSError, UnicodeError) as exc:
+                log.warning("Session aborted: %s", exc)
+                success = False
+        if options.once:
+            return 0 if success else 1
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="Serve the current directory to a ZX Spectrum Next.")
+    parser.add_argument("-a", dest="always", action="store_true", help="send all eligible files")
+    parser.add_argument("-o", dest="once", action="store_true", help="serve one connection, then exit")
+    parser.add_argument("-v", dest="verbose", action="store_true", help="log each packet")
+    parser.set_defaults(drive="/", payload=1024)
+    for letter in "cde":
+        parser.add_argument("-" + letter, dest="drive", action="store_const", const=letter + ":/",
+                            help=f"send to drive {letter.upper()}")
+    parser.add_argument("-s", dest="payload", action="store_const", const=256, help="safe 256-byte packets")
+    parser.add_argument("-u", dest="payload", action="store_const", const=1455, help="unsafe 1455-byte packets")
+    parser.add_argument("--timeout", type=float, default=30,
+                        help="socket timeout in seconds (default 30, maximum 86400)")
+    parser.add_argument("--bind", default="0.0.0.0", help="local address to listen on")
+    parser.add_argument("--allow", type=ipaddress.IPv4Address, help="accept only this client IPv4 address")
+    options = parser.parse_args(argv)
+    if not 0 < options.timeout <= 86400:
+        parser.error("--timeout must be positive and at most 86400 seconds")
+    if options.allow:
+        options.allow = str(options.allow)
+    return options
+
+
+def show_root(options):
+    log.info("NextSync server, protocol %s, sync root %s", VERSION.decode(), Path.cwd())
+    if options.bind == "0.0.0.0":
+        try:
+            hostname, _, addresses = socket.gethostbyname_ex(socket.gethostname())
+            log.info("Host %s (%s)", hostname, ", ".join(addresses))
+        except (OSError, UnicodeError) as exc:
+            log.warning("Could not look up local addresses: %s", exc)
+    if not IGNOREFILE.is_file():
+        log.warning("No %s, check the sync root before connecting", IGNOREFILE)
+    load_checkpoint()  # Warn about legacy data before the Next connects.
+    files, _ = scan_files(options.drive)
+    size = sum(source.size for source in files)
+    log.log(logging.WARNING if len(files) >= 100 or size >= 1_000_000 else logging.INFO,
+            "%d eligible files, %d bytes before checking client history", len(files), size)
+
 
 def main():
-    print(f"NextSync server, protocol version {VERSION}")
-    print("by Jari Komppa 2020")
-    print()
-    hostinfo = socket.gethostbyname_ex(socket.gethostname())    
-    print(f"Running on host:\n    {hostinfo[0]}")
-    if hostinfo[1] != []:
-        print("Aliases:")
-        for x in hostinfo[1]:
-            print(f"    {x}")
-    if hostinfo[2] != []:
-        print("IP addresses:")
-        for x in hostinfo[2]:
-            print(f"    {x}")
+    options = parse_args()
+    logging.basicConfig(level=logging.DEBUG if options.verbose else logging.INFO,
+                        format="%(asctime)s | %(levelname)s | %(message)s")
+    try:
+        show_root(options)
+        with socket.create_server((options.bind, PORT)) as listener:
+            log.info("Listening on %s:%d", options.bind, PORT)
+            return serve(listener, options)
+    except KeyboardInterrupt:
+        return 130
+    except (OSError, UnicodeError) as exc:
+        log.error("Server error: %s", exc)
+        return 1
 
-    # If we're unsure of the ip, try getting it via internet connection
-    if len(hostinfo[2]) > 1 or "127" in hostinfo[2][0]:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("8.8.8.8", 80)) # ping google dns
-            print(f"Primary IP:\n    {s.getsockname()[0]}")
-            
-
-    warnings()
-    
-    working = True
-    while working:
-        print(f"{timestamp()} | NextSync listening to port {PORT}")
-        totalbytes = 0
-        payloadbytes = 0
-        starttime = 0
-        retries = 0
-        packets = 0
-        restarts = 0
-        gee = 0        
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("", PORT))
-            s.listen()
-            conn, addr = s.accept()
-            # Make sure *nixes close the socket when we ask it to.
-            conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
-            f = getFileList()
-            print(f'{timestamp()} | Sync file list has {len(f)} files.')
-            knownfiles = []
-            if os.path.isfile(SYNCPOINT):
-                with open(SYNCPOINT) as kf:
-                    knownfiles = kf.read().splitlines()
-            fn = 0
-            filedata = b''
-            packet = b''
-            fileofs = 0
-            totalbytes = 0
-            packetno = 0
-            starttime = time.time()
-            endtime = starttime
-            with conn:                
-                print(f'{timestamp()} | Connected by {addr[0]} port {addr[1]}')
-                talking = True                
-                while talking:
-                    data = conn.recv(1024)
-                    if not data:
-                        break
-                    decoded = data.decode()
-                    print(f'{timestamp()} | Data received: "{decoded}", {len(decoded)} bytes')
-                    if data == b"Sync3":
-                        print(f'{timestamp()} | Sending "{VERSION3}"')
-                        packet = str.encode(VERSION3)
-                        sendpacket(conn, packet, 0)
-                        packets += 1
-                        totalbytes += len(packet)
-                    elif data == b"Next" or data == b"Neex": # Really common mistransmit. Probably uart-esp..
-                        if data == b"Neex":
-                            gee += 1
-                        if fn >= len(f):
-                            print(f"{timestamp()} | Nothing (more) to sync")
-                            packet = b'\x00\x00\x00\x00\x00' # end of.
-                            packets += 1
-                            sendpacket(conn, packet, 0)
-                            totalbytes += len(packet)
-                            # Sync complete, set sync point
-                            update_syncpoint(knownfiles)
-                        else:
-                            specfn = opt_drive + f[fn][0].replace('\\','/')
-                            print(f"{timestamp()} | File:{f[fn][0]} (as {specfn}) length:{f[fn][1]} bytes")
-                            packet = (f[fn][1]).to_bytes(4, byteorder="big") + (len(specfn)).to_bytes(1, byteorder="big") + (specfn).encode()
-                            packets += 1
-                            sendpacket(conn, packet, 0)
-                            totalbytes += len(packet)
-                            with open(f[fn][0], 'rb') as srcfile:
-                                filedata = srcfile.read()
-                            payloadbytes += len(filedata)
-                            if f[fn][0] not in knownfiles:
-                                knownfiles.append(f[fn][0])
-                            fileofs = 0
-                            packetno = 0
-                            fn+=1
-                    elif data == b"Get" or data == b"Gee": # Really common mistransmit. Probably uart-esp..
-                        bytecount = MAX_PAYLOAD
-                        if bytecount + fileofs > len(filedata):
-                            bytecount = len(filedata) - fileofs                        
-                        packet = filedata[fileofs:fileofs+bytecount]
-                        print(f"{timestamp()} | Sending {bytecount} bytes, offset {fileofs}/{len(filedata)}")
-                        packets += 1
-                        sendpacket(conn, packet, packetno)
-                        totalbytes += len(packet)
-                        fileofs += bytecount                        
-                        packetno += 1
-                        if data == b"Gee":
-                            gee += 1
-                    elif data == b"Retry":
-                        retries += 1
-                        print(f"{timestamp()} | Resending")
-                        sendpacket(conn, packet, packetno - 1)
-                    elif data == b"Restart":
-                        restarts += 1
-                        print(f"{timestamp()} | Restarting")
-                        fileofs = 0
-                        packetno = 0
-                        sendpacket(conn, str.encode("Back"), 0)
-                    elif data == b"Bye":
-                        sendpacket(conn, str.encode("Later"), 0)
-                        print(f"{timestamp()} | Closing connection")
-                        talking = False
-                    elif data == b"Sync2" or data == b"Sync1" or data == b"Sync":
-                        packet = str.encode("Nextsync 0.8 or later needed")
-                        print(f'{timestamp()} | Old version requested')
-                        sendpacket(conn, packet, 0)
-                        packets += 1
-                        totalbytes += len(packet)
-                    else:
-                        print(f"{timestamp()} | Unknown command")
-                        sendpacket(conn, str.encode("Error"), 0)
-                endtime = time.time()
-        deltatime = endtime - starttime
-        print(f"{timestamp()} | {totalbytes/1024:.2f} kilobytes transferred in {deltatime:.2f} seconds, {(totalbytes/deltatime)/1024:.2f} kBps")
-        print(f"{timestamp()} | {payloadbytes/1024:.2f} kilobytes payload, {(payloadbytes/deltatime)/1024:.2f} kBps effective speed")
-        print(f"{timestamp()} | packets: {packets}, retries: {retries}, restarts: {restarts}, gee: {gee}")
-        print(f"{timestamp()} | Disconnected")
-        print()                
-        if opt_sync_once:
-            working = False
-            
 
 if __name__ == "__main__":
-    for x in sys.argv[1:]:
-        if x == '-c':
-            opt_drive = 'c:/'
-        elif x == '-d':
-            opt_drive = 'd:/'
-        elif x == '-e':
-            opt_drive = 'e:/'
-        elif x == '-a':
-            opt_always_sync = True
-        elif x == '-o':
-            opt_sync_once = True
-        elif x == '-s':
-            MAX_PAYLOAD = 256
-        elif x == '-u':
-            MAX_PAYLOAD = 1455
-        else:
-            print(f"Unknown parameter: {x}")
-            print("""
-        Run without parameters for normal action. See nextsync.txt for details.
-        
-        Optional parameters:
-        -a - Always sync, regardless of timestamps (doesn't skip ignore file)
-        -o - Sync once, then quit. Default is to keep the sync loop running.
-        -s - Use safe payload size (256 bytes). Slower, but more robust. 
-             Use this if you get a lot of retries.
-        -u - To live on the edge, you can try to use really unsafe payload
-             size (1455 bytes). Faster, but more likely to break.
-        -c - Prefix filenames with c: (i.e, /dot/foo becomes c:/dot/foo)
-        -d - Prefix filenames with d: (i.e, /dot/foo becomes d:/dot/foo)
-        -e - Prefix filenames wieh e: (i.e, /dot/foo becomes e:/dot/foo)
-        """)
-            sys.exit()
-
-    main()
+    raise SystemExit(main())
